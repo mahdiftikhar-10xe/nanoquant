@@ -1,0 +1,36 @@
+# Run with: docker compose run --rm nanoquant
+# Requires the NVIDIA Container Toolkit on the host.
+services:
+    nanoquant:
+        build:
+            context: .
+            dockerfile: Dockerfile
+            args:
+                # Default 0: quantize-only image (skips CUDA kernel compile).
+                # Set BUILD_KERNELS=1 for fast decode / kernel benchmarking.
+                BUILD_KERNELS: ${BUILD_KERNELS:-0}
+        image: nanoquant:cuda12.4
+        # NOTE: do NOT bind-mount the whole repo here — it would shadow the
+        # kernels compiled into the image. Mount only the HF cache and a host
+        # ./checkpoints dir for .pt models. For live code editing, rebuild the
+        # image, or exec in and re-run compile_kernel.sh after mounting.
+        volumes:
+            - hf-cache:/root/.cache/huggingface
+            - ./checkpoints:/workspace/nanoquant/checkpoints
+        environment:
+            - HF_TOKEN=${HF_TOKEN:-}
+            - HF_HOME=/root/.cache/huggingface
+        # Expose all GPUs to the container.
+        deploy:
+            resources:
+                reservations:
+                    devices:
+                        - driver: nvidia
+                          count: all
+                          capabilities: [gpu]
+        stdin_open: true
+        tty: true
+        working_dir: /workspace/nanoquant
+
+volumes:
+    hf-cache:

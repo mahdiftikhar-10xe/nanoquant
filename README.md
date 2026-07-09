@@ -60,6 +60,28 @@ cd src/nanoquant/kernel
 bash compile_kernel.sh
 ```
 
+### Docker (CUDA)
+
+Requires an NVIDIA GPU host with recent drivers and the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+The image is based on CUDA 12.4 (matching the `torch>=2.6` cu124 wheels) and
+compiles the binary kernels during build.
+
+```bash
+# Build the image (prebuilds kernels for sm_80/89/90)
+docker compose build
+
+# Drop into a GPU-enabled shell (place .pt checkpoints under ./checkpoints)
+docker compose run --rm nanoquant
+
+# Or run a command directly
+docker compose run --rm nanoquant \
+    python -m nanoquant.main --model_id meta-llama/Llama-2-7b-hf --ppl_task wikitext2
+```
+
+Set `HF_TOKEN` in the environment (or a `.env` file) for gated models. Building
+for other GPU arches: `docker compose build --build-arg TORCH_CUDA_ARCH_LIST="8.6"`.
+
 ---
 
 ## 🎯 Usage

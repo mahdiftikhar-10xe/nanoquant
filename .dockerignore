@@ -1,0 +1,10 @@
+.git
+.gitignore
+.rsyncignore
+.zed
+media
+**/__pycache__
+**/*.pyc
+**/build
+**/*.so
+*.pt
