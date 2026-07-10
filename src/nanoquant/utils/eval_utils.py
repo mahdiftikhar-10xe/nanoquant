@@ -149,7 +149,7 @@ def evaluate_model(
                     "tokenizer": tokenizer,
                 },
                 tasks=task_names,
-                num_fewshot=num_fewshot,
+                num_fewshot=None if num_fewshot is not None and num_fewshot < 0 else num_fewshot,
                 batch_size=batch_size,
                 device=str(device),
                 limit=None if limit == -1 else limit,

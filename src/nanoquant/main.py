@@ -51,7 +51,10 @@ class QuantArguments:
     bits: float = field(default=1.0, metadata={"help": "Target quantization bits"})
     seed: int = field(default=0, metadata={"help": "Random seed"})
     num_calib_samples: int = field(default=128, metadata={"help": "Number of calibration samples"})
-    calib_dataset: str = field(default="wikitext2", metadata={"help": "Calibration dataset"})
+    calib_dataset: str = field(
+        default="wikitext2",
+        metadata={"help": "Calibration dataset: wikitext2, c4, openwebmath, proofpile, or a disk path"},
+    )
     calib_shrinkage: float = field(default=0.4, metadata={"help": "Calibration shrinkage factor"})
     calib_strategy: str = field(
         default="online",
@@ -104,11 +107,14 @@ class EvalArguments:
         metadata={"help": "Perplexity dataset(s), comma-separated. Leave empty to skip."},
     )
     zeroshot_task: str = field(
-        default="boolq,piqa,hellaswag,winogrande,arc_easy,arc_challenge",
+        default="boolq,piqa,hellaswag,winogrande,arc_easy,arc_challenge,gsm8k",
         metadata={"help": "Zero-shot tasks, comma-separated. Leave empty to skip."},
     )
     batch_size: str = field(default="auto", metadata={"help": "Batch size for zero-shot evaluation (auto = automatic)"})
-    num_fewshot: int = field(default=0, metadata={"help": "Few-shot examples for zero-shot tasks"})
+    num_fewshot: int = field(
+        default=-1,
+        metadata={"help": "Few-shot examples for zero-shot tasks. -1 uses each task's own default (e.g. gsm8k=5, MC tasks=0)."},
+    )
     limit: int = field(default=-1, metadata={"help": "Sample limit for zero-shot (-1 = all)"})
 
 

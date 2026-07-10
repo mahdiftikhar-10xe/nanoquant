@@ -103,10 +103,14 @@ def get_trainenc(dataset_path, nsamples=128, seed=0):
 
 
 def _generate_samples_from_dataset(dataset_name, dataset_config, num_samples_to_generate, tokenizer, seq_len,
-                                   shuffle_buffer_size, seed):
+                                   shuffle_buffer_size, seed, text_column="text"):
     """
     Helper function to generate a specific number of samples from a single dataset.
     It includes special handling for 'wikitext' and generic handling for other streaming datasets.
+
+    ``text_column`` selects which field holds the raw document text (default ``"text"``),
+    letting datasets that use a different column name (e.g. math corpora) flow through the
+    generic streaming path.
     """
     from ..utils.utils import set_seed
     set_seed(seed)
@@ -171,8 +175,7 @@ def _generate_samples_from_dataset(dataset_name, dataset_config, num_samples_to_
 
     # Filter for documents longer than the required sequence length
     def is_long_enough(sample):
-        # Use 'text' column, common for these datasets
-        return len(tokenizer(sample['text'], truncation=False)['input_ids']) > seq_len
+        return len(tokenizer(sample[text_column], truncation=False)['input_ids']) > seq_len
 
     filtered_dataset = dataset.filter(is_long_enough)
     samples_iterator = iter(filtered_dataset.take(num_samples_to_generate * 5))  # Increased buffer
@@ -186,7 +189,7 @@ def _generate_samples_from_dataset(dataset_name, dataset_config, num_samples_to_
             break
 
         # Tokenize the document and randomly slice a chunk of seq_len
-        trainenc = tokenizer(long_document["text"], return_tensors="pt")
+        trainenc = tokenizer(long_document[text_column], return_tensors="pt")
 
         if trainenc.input_ids.shape[1] <= seq_len:
             continue  # Skip if this specific document is somehow too short after all
@@ -215,13 +218,23 @@ def prepare_dataset(model_id, quant_config):
         return calib_data
 
     calib_data_type = quant_config['calib_dataset']
-    assert calib_data_type in ['wikitext2', 'c4']
+
+    # (hf_dataset_name, hf_config, text_column) for each supported calibration source.
+    # Math corpora expose long, formula-rich documents suitable for calibration; they
+    # flow through the generic streaming path in _generate_samples_from_dataset.
+    CALIB_DATASETS = {
+        'wikitext2': ("Salesforce/wikitext", "wikitext-2-raw-v1", "text"),
+        'c4': ("allenai/c4", "en", "text"),
+        # --- Mathematics-focused calibration corpora ---
+        'openwebmath': ("open-web-math/open-web-math", None, "text"),
+        'proofpile': ("EleutherAI/proof-pile-2", "default", "text"),
+    }
+    assert calib_data_type in CALIB_DATASETS, \
+        f"Unsupported calib_dataset '{calib_data_type}'. Choose one of {list(CALIB_DATASETS)} or a disk path."
 
     tokenizer = load_tokenizer(model_id)
 
-    # Use a list of Nones if no configs are provided
-    dataset_name = "Salesforce/wikitext" if "wikitext2" == calib_data_type else "allenai/c4"
-    dataset_config = "wikitext-2-raw-v1" if "wikitext2" == calib_data_type else "en"
+    dataset_name, dataset_config, text_column = CALIB_DATASETS[calib_data_type]
 
     # Generate samples from each dataset
     samples = _generate_samples_from_dataset(
@@ -232,6 +245,7 @@ def prepare_dataset(model_id, quant_config):
         seq_len=quant_config['seqlen'],
         shuffle_buffer_size=10000,
         seed=quant_config['seed'],
+        text_column=text_column,
     )
 
     if not samples:
