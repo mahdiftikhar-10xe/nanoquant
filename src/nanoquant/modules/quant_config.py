@@ -14,6 +14,8 @@ def NanoQuantConfig(
     calib_strategy: str = "online",
     seqlen: int = 2048,
     device_map: str = "cpu",
+    # layer selection: "all" | "middle_half" | "a:b" range | comma-separated indices
+    quant_layers: str = "all",
     # tune_nonfact
     tune_nonfact: bool = True,
     nonfact_lr: float = 1e-4,
@@ -52,6 +54,7 @@ def NanoQuantConfig(
         "calib_strategy": calib_strategy,
         "seqlen": seqlen,
         "device_map": device_map,
+        "quant_layers": quant_layers,
         # tune_nonfact
         "tune_nonfact": tune_nonfact,
         "nonfact_lr": nonfact_lr,

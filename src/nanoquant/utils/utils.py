@@ -114,6 +114,49 @@ def get_decoder_layers(model):
     raise AttributeError(f"Could not find decoder layers for model architecture '{model_type}'.")
 
 
+def resolve_layers_to_quantize(num_layers: int, spec: str = "all") -> set:
+    """
+    Resolve which decoder layer indices to quantize from a spec string.
+
+    Supported specs:
+        "all"          -> quantize every layer (default).
+        "middle_half"  -> keep the first and last quarter in full precision,
+                          quantize the middle half. Ends are floor(num_layers/4).
+        "a:b"          -> quantize the half-open range [a, b) (Python slice semantics).
+        "i,j,k"        -> quantize exactly the listed indices.
+
+    Returns a set of layer indices (0-based) to quantize.
+    """
+    spec = (spec or "all").strip()
+    if spec == "all":
+        return set(range(num_layers))
+    if spec == "middle_half":
+        q = num_layers // 4
+        return set(range(q, num_layers - q))
+    if ":" in spec:
+        a_str, b_str = spec.split(":", 1)
+        a = int(a_str) if a_str.strip() else 0
+        b = int(b_str) if b_str.strip() else num_layers
+        # allow negative indices (e.g. "8:-8")
+        if a < 0:
+            a += num_layers
+        if b < 0:
+            b += num_layers
+        return set(range(max(0, a), min(num_layers, b)))
+    # comma-separated explicit indices
+    idxs = set()
+    for tok in spec.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        i = int(tok)
+        if i < 0:
+            i += num_layers
+        if 0 <= i < num_layers:
+            idxs.add(i)
+    return idxs
+
+
 def get_decoder_layer_cls_name(model: nn.Module) -> List[str]:
     """Helper to get the class name of the decoder blocks (to prevent accelerate from splitting blocks)."""
     try:

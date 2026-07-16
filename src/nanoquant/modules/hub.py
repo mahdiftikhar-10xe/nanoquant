@@ -57,6 +57,9 @@ class NanoQuantConfigDataclass:
     calib_strategy: str = "online"
     seqlen: int = 2048
     device_map: str = "cpu"
+    # layer selection: which decoder layers to quantize
+    # "all" | "middle_half" | "a:b" range | comma-separated indices
+    quant_layers: str = "all"
     # tune_nonfact
     tune_nonfact: bool = True
     nonfact_lr: float = 1e-4

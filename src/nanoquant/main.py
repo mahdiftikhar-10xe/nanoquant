@@ -63,6 +63,14 @@ class QuantArguments:
             "choices": ["online", "two_phase", "dbf", "none"],
         },
     )
+    quant_layers: str = field(
+        default="all",
+        metadata={
+            "help": "Which decoder layers to quantize: 'all', 'middle_half' "
+                    "(keep first/last quarter in full precision), an 'a:b' range, "
+                    "or comma-separated indices (e.g. '4,5,6')."
+        },
+    )
 
 
 @dataclass
@@ -152,6 +160,7 @@ def main():
         calib_dataset=quant_args.calib_dataset,
         calib_shrinkage=quant_args.calib_shrinkage,
         calib_strategy=quant_args.calib_strategy,
+        quant_layers=quant_args.quant_layers,
         seqlen=model_args.seqlen,
         device_map=model_args.device_map,
         tune_nonfact=tune_args.tune_nonfact,
