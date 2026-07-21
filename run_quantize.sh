@@ -6,11 +6,12 @@ set -euo pipefail
 # ----------------------------------------------------------------------------
 # Config — edit these
 # ----------------------------------------------------------------------------
-MODEL_ID="Qwen/Qwen3-1.7B"
-QUANT_LAYERS="middle_half"        # all | middle_half | a:b | comma-separated indices
+MODEL_ID="google/gemma-3-1b-it"
+QUANT_LAYERS="all"        # all | middle_half | a:b | comma-separated indices
 BITS="1.0"
 PPL_TASK="wikitext2"
-ZEROSHOT_TASK="arc_challenge,arc_easy"
+ZEROSHOT_TASK="arc_challenge,arc_easy,gsm8k"
+LIMIT="250"               # per-task sample limit for zero-shot eval
 
 # ----------------------------------------------------------------------------
 # Derive a filesystem-safe run name: <model>__<layers>__<bits>bit
@@ -42,6 +43,7 @@ echo "   bits          : $BITS"
 echo "   checkpoint    : ./checkpoints/${RUN_NAME}.pt"
 echo "   ppl task      : $PPL_TASK"
 echo "   zeroshot task : $ZEROSHOT_TASK"
+echo "   sample limit  : $LIMIT"
 echo "   log           : $LOG_FILE"
 echo "==============================================================="
 
@@ -53,6 +55,7 @@ docker compose run --rm nanoquant \
         --qmodel_path "$QMODEL_PATH" \
         --ppl_task "$PPL_TASK" \
         --zeroshot_task "$ZEROSHOT_TASK" \
+        --limit "$LIMIT" \
     2>&1 | tee "$LOG_FILE"
 
 echo "Done. Checkpoint: ./checkpoints/${RUN_NAME}.pt  |  Log: $LOG_FILE"

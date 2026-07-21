@@ -45,6 +45,16 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
     q_blocks = get_decoder_layers(model)
     fp_blocks = get_decoder_layers(fp_model)
     layers_to_factorize = get_layers_to_factorize(model.config.model_type)
+    # module selection: optionally restrict factorization to attention- or
+    # mlp-only sub-layers (others stay full precision). Default "all".
+    quant_modules = quant_config.get("quant_modules", "all")
+    if quant_modules == "attn":
+        layers_to_factorize = [n for n in layers_to_factorize if n.startswith("self_attn")]
+    elif quant_modules == "mlp":
+        layers_to_factorize = [n for n in layers_to_factorize if n.startswith("mlp")]
+    elif quant_modules != "all":
+        raise ValueError(f"Unsupported quant_modules '{quant_modules}' (expected all|attn|mlp).")
+    print(f"Factorizing sub-layers ({quant_modules}): {layers_to_factorize}")
     # get admm ranks
     admm_ranks = calculate_ranks(model, layers_to_factorize, quant_config)
     # resolve which decoder-layer indices to quantize (default: all)

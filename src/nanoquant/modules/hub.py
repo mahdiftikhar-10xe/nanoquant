@@ -60,6 +60,9 @@ class NanoQuantConfigDataclass:
     # layer selection: which decoder layers to quantize
     # "all" | "middle_half" | "a:b" range | comma-separated indices
     quant_layers: str = "all"
+    # module selection: which sub-layers within each quantized decoder layer to
+    # factorize. "all" | "attn" (self_attn.* only) | "mlp" (mlp.* only).
+    quant_modules: str = "all"
     # tune_nonfact
     tune_nonfact: bool = True
     nonfact_lr: float = 1e-4
