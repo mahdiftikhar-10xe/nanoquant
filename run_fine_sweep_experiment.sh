@@ -15,8 +15,9 @@ BITS="1.0"
 GSM8K_LIMIT="250"
 GSM8K_FEWSHOT="5"
 
-# Constant-size (3-layer) non-overlapping windows over the suspect band.
-WINDOWS=("7:10" "10:13" "13:16" "16:19" "19:22")
+# Constant-size (4-layer) windows tiling the WHOLE network (0–27), so every layer
+# is covered exactly once on one fair, equal-size axis. All run fresh.
+WINDOWS=("0:4" "4:8" "8:12" "12:16" "16:20" "20:24" "24:28")
 
 # ----------------------------------------------------------------------------
 sanitize() { echo "$1" | tr '/:, ' '____'; }
