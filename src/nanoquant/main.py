@@ -53,7 +53,7 @@ class QuantArguments:
     num_calib_samples: int = field(default=128, metadata={"help": "Number of calibration samples"})
     calib_dataset: str = field(
         default="wikitext2",
-        metadata={"help": "Calibration dataset: wikitext2, c4, openwebmath, proofpile, or a disk path"},
+        metadata={"help": "Calibration dataset: wikitext2, c4, openwebmath, proofpile, gsm8k, metamathqa, orca_math, or a disk path"},
     )
     calib_shrinkage: float = field(default=0.4, metadata={"help": "Calibration shrinkage factor"})
     calib_strategy: str = field(

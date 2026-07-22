@@ -206,6 +206,40 @@ def _generate_samples_from_dataset(dataset_name, dataset_config, num_samples_to_
     return calibration_samples
 
 
+def _generate_qa_samples(hf_name, hf_config, split, q_field, a_field,
+                         num_samples_to_generate, tokenizer, seq_len, seed):
+    """
+    Generate calibration samples from a short-document QA corpus (e.g. GSM8K, MetaMathQA).
+
+    Each row is formatted with the same ``Question: ...\\nAnswer: ...`` template used by GSM8K
+    evaluation, all rows are concatenated into a single token stream, and ``seq_len`` windows
+    are randomly sliced out (mirrors the wikitext concatenate-then-slice path). QA docs are far
+    shorter than ``seq_len``, so the length-filtering streaming path would yield nothing.
+    """
+    set_seed(seed)
+
+    if num_samples_to_generate == 0:
+        return []
+
+    print(f"\nProcessing QA dataset: {hf_name} (concatenating Q/A pairs)")
+    ds = load_dataset(hf_name, hf_config, split=split) if hf_config else load_dataset(hf_name, split=split)
+    all_text = "\n\n".join(
+        f"Question: {q}\nAnswer: {a}"
+        for q, a in zip(ds[q_field], ds[a_field])
+    )
+    trainenc = tokenizer(all_text, return_tensors="pt")
+    if trainenc.input_ids.shape[1] <= seq_len:
+        raise ValueError(f"Concatenated {hf_name} is not long enough for seq_len={seq_len}.")
+
+    samples = []
+    for _ in trange(num_samples_to_generate, desc=f"Slicing concatenated {hf_name}"):
+        i = random.randint(0, trainenc.input_ids.shape[1] - seq_len - 1)
+        inp = trainenc.input_ids[:, i:i + seq_len]
+        assert inp.shape[1] == seq_len
+        samples.append({'input_ids': inp.squeeze(0).tolist(), 'attention_mask': [1] * seq_len})
+    return samples
+
+
 def prepare_dataset(model_id, quant_config):
     """
     Creates a calibration dataset from one or more datasets based on the given arguments
@@ -229,24 +263,46 @@ def prepare_dataset(model_id, quant_config):
         'openwebmath': ("open-web-math/open-web-math", None, "text"),
         'proofpile': ("EleutherAI/proof-pile-2", "default", "text"),
     }
-    assert calib_data_type in CALIB_DATASETS, \
-        f"Unsupported calib_dataset '{calib_data_type}'. Choose one of {list(CALIB_DATASETS)} or a disk path."
+
+    # QA-style math-reasoning calibration corpora. Each entry:
+    #   name -> (hf_dataset, hf_config, split, question_field, answer_field)
+    # Docs are short (Q+A well under seq_len), so these are concatenated then random-sliced
+    # (like wikitext) via _generate_qa_samples, not streamed/filtered by length.
+    CALIB_QA_DATASETS = {
+        'gsm8k':      ("gsm8k",                                  "main", "train", "question", "answer"),
+        'metamathqa': ("meta-math/MetaMathQA",                   None,   "train", "query",    "response"),
+        'orca_math':  ("microsoft/orca-math-word-problems-200k", None,   "train", "question", "answer"),
+    }
 
     tokenizer = load_tokenizer(model_id)
 
-    dataset_name, dataset_config, text_column = CALIB_DATASETS[calib_data_type]
+    if calib_data_type in CALIB_QA_DATASETS:
+        hf_name, hf_config, split, q_field, a_field = CALIB_QA_DATASETS[calib_data_type]
+        samples = _generate_qa_samples(
+            hf_name, hf_config, split, q_field, a_field,
+            num_samples_to_generate=quant_config['num_calib_samples'],
+            tokenizer=tokenizer,
+            seq_len=quant_config['seqlen'],
+            seed=quant_config['seed'],
+        )
+    else:
+        assert calib_data_type in CALIB_DATASETS, (
+            f"Unsupported calib_dataset '{calib_data_type}'. Choose one of "
+            f"{list(CALIB_DATASETS) + list(CALIB_QA_DATASETS)} or a disk path."
+        )
+        dataset_name, dataset_config, text_column = CALIB_DATASETS[calib_data_type]
 
-    # Generate samples from each dataset
-    samples = _generate_samples_from_dataset(
-        dataset_name=dataset_name,
-        dataset_config=dataset_config,
-        num_samples_to_generate=quant_config['num_calib_samples'],
-        tokenizer=tokenizer,
-        seq_len=quant_config['seqlen'],
-        shuffle_buffer_size=10000,
-        seed=quant_config['seed'],
-        text_column=text_column,
-    )
+        # Generate samples from each dataset
+        samples = _generate_samples_from_dataset(
+            dataset_name=dataset_name,
+            dataset_config=dataset_config,
+            num_samples_to_generate=quant_config['num_calib_samples'],
+            tokenizer=tokenizer,
+            seq_len=quant_config['seqlen'],
+            shuffle_buffer_size=10000,
+            seed=quant_config['seed'],
+            text_column=text_column,
+        )
 
     if not samples:
         raise ValueError(f"Could not generate any samples with sequence length {quant_config['seqlen']}.")
