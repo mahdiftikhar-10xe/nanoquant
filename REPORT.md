@@ -1,246 +1,298 @@
 # NanoQuant 1-bit Study — Qwen3-1.7B
 
-**Do this:** if you 1-bit quantize this model, protect the fragile middle (layers **~8–23**, trough at **16–19**) at higher precision and quantize the robust ends (**0–7, 24–27**) hard. That single lever is what every experiment below points to.
+## Summary
 
-**Direct test (Exp 9):** we left the fragile middle (layers 8–23) at full precision and 1-bit quantized only the "robust" ends (layers 0–7 and 24–27) — 12 layers, **~35% of the model's weights**. Result: **GSM8K 0.272** (27%), vs fp baseline 0.70 (70%) and all-layers-1-bit ~0.
+Best configuration: 24/28 layers 1-bit, 4 layers kept fp, MetaMathQA calibration → GSM8K 0.472 (Exp 13). Above the 0.42 Bonsai target at ~86% of layers quantized.
 
-- **It's a working model, not a dead one** (0.272 ≫ the ~0 you get quantizing everything). So protecting the middle *does* help.
-- **But it scores below quantizing just 7 layers** (0:7 window = 0.42). More layers quantized → lower score, even when they're the "cheap" ones.
-- **The cheap ends aren't cheap in bulk.** Each end window alone scores 0.53–0.68; quantize all of them together and it drops to 0.27 — damage compounds faster than the per-window numbers suggest.
-- **Takeaway:** choosing *which* layers to quantize isn't enough to compress hard and stay usable. You need **variable bit-width** — spend more bits on the fragile middle, fewer on the ends.
+- Calibration domain is the largest lever. wikitext2 → MetaMathQA on the same quantized model: 0.272 → 0.680 (Exp 10).
+- Quantized-layer count controls the score; at least one fp anchor is required. All-layers 1-bit collapses to ~0 (Exp 13b, gemma; Exp 4 drift on Qwen3).
+- Layer position is not significant under in-domain calibration. The wikitext2 U-shape (trough 16–19) flattens under MetaMathQA (Exp 12); moving the anchor 16–19 → 12–15 changes nothing (Exp 18: 0.452 vs 0.472, within ±0.032 stderr).
+- Pre-transforming the base does not help: QuantX scaling (Exp 16, 0.372) and block-Hadamard rotation (Exp 17, 0.328) both score below the stock base (0.472) on an identical recipe.
+- The ship config generalizes past GSM8K. Minerva MATH (1750 problems, 4-shot): **0.1069 exact / 0.1291 math_verify**, with accuracy falling monotonically prealgebra 0.252 → intermediate_algebra 0.028 (Exp 15). No fp16 Minerva baseline yet, so this is not yet a retention figure.
 
-**One-line result:** 1-bit damage is not local — it **compounds with depth** and concentrates in a **broad mid band (~8–23), worst at layers 16–19**. Quantize one layer → fine (GSM8K 0.66 vs fp 0.70). Quantize all → dead (GSM8K ≈ 0).
+Setup: Qwen/Qwen3-1.7B (28 layers), NanoQuant 1-bit (binary ±1 low-rank), GSM8K 250 / 5-shot, fp baseline 0.70. Updated 2026-07-29.
 
-**Setup:** Qwen/Qwen3-1.7B (28 layers) · NanoQuant 1-bit (binary ±1 low-rank) · GSM8K 250 / 5-shot · 9 experiments (all complete) · updated 2026-07-22.
-
----
-
-## Top findings (ranked)
-
-> **The load-bearing result (Exp 9): count beats position.** Quantizing the two "robust" ends together — 12 layers, ~35% of weights — scores GSM8K **0.272**: a working model, but below quantizing just 7 layers (0.42). The cheap layers aren't cheap in bulk; total budget dominates *which* layers you pick. Position-only protection won't reach usable accuracy at real compression → need **variable bit-width**.
-
-1. **One layer is free, the whole model collapses.** fp baseline = **0.70**; layer-0-only = **0.660** (within ~1 layer of full precision). All layers = **~0**.
-2. **Damage concentrates in a broad mid band, U-shaped across depth.** Full-network sweep (equal 4-layer windows) pins the trough at **16–19** (GSM8K **0.120**); fragility is graded across **8–23**; only the ends are cheap (0–3 = 0.64, 24–27 = 0.68). Coarse 7-layer windows agreed (worst 14–20 = 0.024).
-3. **Which sub-layer you pick doesn't matter.** Attention-only across all layers still collapses (**0.088**), even though MLP carries 2.6× the per-layer error.
-4. **A few layers are survivable.** Two layers = **0.612**. The model absorbs a small budget before sliding.
-5. **Perplexity lies.** Middle-half quant reads PPL ~19 while ARC-challenge is already at random chance. Track task accuracy, not PPL.
+![Every 1-bit run, ranked by GSM8K strict](report_charts/09_master_gsm8k.png)
 
 ---
 
-## The centerpiece — similarity across layers × generation depth (Exp 4)
+## Budget curve
 
-**Takeaway:** the quantized model tracks the float model well only in a mid band (layers ~2–14). A dark band at layers **15–21** and the **final layer 27** stay diverged through the entire generation — that's where the model actually breaks.
+Under MetaMathQA calibration, GSM8K decreases monotonically with quantized-layer count. A small fp anchor holds the score above target to ~86% coverage; with no anchor it collapses.
+
+| Layers 1-bit | fp anchor | Calib | GSM8K | Note |
+| -----------: | :-------- | :---- | ----: | :--- |
+| 0 / 28 | all fp | — | **0.70** | baseline |
+| 1 / 28 | 27 fp | wikitext2 | 0.660 | one layer is free |
+| 4 / 28 | keep 0–3 quantized | metamathqa | **0.720** | Exp 12 — at/above fp within noise |
+| 12 / 28 | keep 8–23 | metamathqa | **0.680** | Exp 10 — near-fp at ~43% of layers |
+| 24 / 28 | keep 16–19 | metamathqa | **0.472** | Exp 13 — best configuration |
+| 24 / 28 | keep 12–15 | metamathqa | **0.452** | Exp 18 — anchor position is interchangeable |
+| 28 / 28 | none | metamathqa | **0.048** | Exp 13b — collapse, but measured on **gemma-3-1b**, not Qwen3 |
+
+The anchor is a binary condition (some fp layers vs none); the count sets the score. Position is not significant under in-domain calibration.
+
+**Caveat on the zero-anchor row:** the only all-layers-1-bit GSM8K number we have is gemma-3-1b (Exp 13b). No Qwen3-1.7B all-1-bit GSM8K run exists — the Qwen3 evidence for zero-anchor collapse is the generation-drift probe (Exp 4: 0/256 tokens match fp), which is qualitative. Treat "anchor is mandatory" as strongly indicated, not measured end-task on Qwen3.
+
+![Budget curve under MetaMathQA calibration](report_charts/10_budget_curve.png)
+
+---
+
+## Findings
+
+### 1. Calibration domain is the dominant lever
+
+Same quant scope, same bits, same tuning — **only `--calib_dataset` changed** (wikitext2 → MetaMathQA):
+
+- Exp 9 → Exp 10: **0.272 → 0.680** at 12 layers 1-bit.
+- Fine sweep (Exp 12): every 4-layer window **≥ 0.556**; the wikitext2 trough at 16–19 goes **0.120 → 0.640 (+0.52)**.
+
+In-domain calibration lets ADMM/KD reconstruct quantized layers on task-relevant activations. **Caveat:** MetaMathQA derives from the GSM8K *train* split (disjoint from test, distribution-close), so part of the gain is task adaptation — fair for the max-compression goal, flag it against general baselines.
+
+![Calibration lever: wikitext2 vs MetaMathQA at the same quant scope](report_charts/06_calib_lever.png)
+
+### 2. Budget dominates position; a small fp anchor is mandatory
+
+- Quantizing the "cheap" ends together (12 layers) scored only **0.272** — worse than quantizing 7 layers (0.42). The cheap layers aren't cheap in bulk; total count dominates *which* layers (Exp 9).
+- All 28 layers 1-bit **collapses to 0.048** even with MetaMathQA (Exp 13b, **gemma-3-1b** — no Qwen3 equivalent run yet). With zero fp layers, per-layer error compounds through the whole residual stream with nothing to absorb it; on Qwen3 the drift probe (Exp 4) shows the same collapse qualitatively.
+- Keep just **4 fp layers** and 24/28 1-bit still scores **0.472** (Exp 13).
+- Move that anchor from 16–19 to 12–15 and the score is **0.452** (Exp 18) — a 0.020 gap against ±0.032 stderr. **Anchor position confirmed interchangeable.**
+
+**Rule:** leave *some* layers fp; then minimize the count of fp layers. Which 4 you keep is interchangeable under in-domain calib.
+
+![Anchor position is interchangeable](report_charts/12_anchor_position.png)
+
+### 3. The "fragile middle" was mostly a calibration artifact
+
+Under wikitext2 the fine sweep showed a sharp U-shape (trough 16–19 = 0.120). Under MetaMathQA it **flattens** — no window below 0.556. The mid-band fragility was reconstruction on off-distribution activations, not an intrinsic weak spot.
+
+![Fine sweep per window: wikitext2 vs MetaMathQA](report_charts/08_fine_sweep_lines.png)
+
+### 4. Pre-transforming the base (QuantX scaling or rotation) hurts the 1-bit path
+
+Same recipe as Exp 13 (24/28 1-bit, keep 16–19 fp, MetaMathQA calib); only the **input model** changed:
+
+| Base | GSM8K strict | flex | strict/flex gap | end-to-end PPL blow-up |
+| ---- | -----------: | ---: | --------------: | ---------------------: |
+| stock fp Qwen3-1.7B (Exp 13) | **0.472** | 0.472 | 0.000 | ×8.2 |
+| QuantX **scaled** (Exp 16) | 0.372 | 0.444 | 0.072 | ×9.6 |
+| QuantX **rotated** (Exp 17) | 0.328 | 0.384 | 0.056 | ×14.3 |
+
+Three things to read off this:
+
+1. **Both transforms lose ground, rotation more than scaling.** Neither clears 0.42 on strict; scaled clears it on flex only (0.444). On flex, scaled is within noise of stock (0.444 vs 0.472, diff 0.028 vs ±0.045 on the difference) while rotated is ~2σ down.
+2. **Answer *formatting* degrades faster than reasoning.** Stock has strict == flex exactly; both transformed bases open a gap, meaning the model still reaches the right number but stops emitting it in GSM8K's strict `#### N` form. A pipeline scoring on flexible extraction would under-report this damage.
+3. **The scaled model's low absolute PPL is a trap.** Its final wikitext PPL is 112.8 vs stock's 162.0 — *better* looking. But it also *starts* lower (11.8 vs 19.7), because scaling changes the weight space before any quantization. Normalize each run to its own block-0 PPL and the ordering flips to match GSM8K exactly: stock ×8.2 < scaled ×9.6 < rotated ×14.3. **Compare relative degradation, never absolute PPL, across different base transforms.**
+
+![Base transform comparison: GSM8K and relative PPL degradation](report_charts/11_base_transform.png)
+
+**Conclusion:** QuantX's scaling/rotation front-end is not complementary to NanoQuant's ADMM+KD reconstruction — it consumes the headroom the reconstruction would otherwise use. Rotation is the worse of the two. **Don't pursue this branch** unless the goal changes to a rotation-aware quantizer.
+
+### 5. Perplexity vs task accuracy
+
+Middle-half quant reads PPL ~19 while ARC-challenge is at random chance (Exp 2). Do not judge a compression level on PPL alone; track task accuracy.
+
+---
+
+## Failure mode
+
+All-layers quantization produces degenerate output rather than degraded output: lm_head receives near-random directions, greedy decode loops on newlines, 0/256 tokens match the float model (Exp 4). Divergence concentrates in a deep band (layers ~15–21) and the final layer and does not recover across generation.
+
+An fp anchor keeps the residual stream on-distribution so compounded error stays bounded.
 
 ![Cosine similarity: layer depth × generation token](report_charts/01_similarity_heatmap.png)
-
-**How to read it:** each cell = cosine similarity between quant and float activations. Bright/yellow = aligned (good, ~1), dark/purple = diverged (bad, ~0). Vertical axis = layer depth (0 top → 27 bottom); horizontal axis = generation depth (token 0 → 255).
-
-**Three things the heatmap shows:**
-
-1. **Persistent dark band at layers 15–21** — low similarity across *every* token position. This is the structural weak spot, and it lines up with the GSM8K critical band (worst window 14–20, Exp 7).
-2. **Final layer (27) is solid dark** — feeds near-random directions straight into `lm_head`, which is why output degenerates.
-3. **Layers 0–1 start bright then go dark** — aligned at token 0, diverged afterward. Once the quant model emits a wrong token, even shallow layers process a different token stream → similarity drops. That's context divergence, not extra quant error.
-
-Mean cosine similarity across all 256 tokens (not just token 0):
-
-| layer | sim @ token 0 | sim mean (all 256) | state                    |
-| ----: | ------------: | -----------------: | :----------------------- |
-|     0 |          0.93 |               0.25 | aligned → context-drifts |
-|    10 |          0.79 |           **0.54** | most stable band         |
-|    16 |          0.63 |               0.23 | critical band            |
-|    21 |          0.28 |               0.39 | critical band            |
-|    27 |          0.25 |           **0.06** | near-random → lm_head    |
-
-**Why it dies:** the deep band (15–21) and final layer never recover across generation. `lm_head` receives near-random directions → greedy decode loops on newlines → **blank output, 0 of 256 tokens match the float model.**
-
-### lm_head output alone, over generation depth
-
-**Takeaway:** the output head starts at 0.40 distance from fp at token 0 (pure quant error), then blows past **orthogonal (1.0), peaking at 1.4** in the first ~30 tokens, before settling around 0.6–0.8. The logits are wrong from the first token and never recover.
-
-![lm_head cosine distance vs generation depth](report_charts/01b_lmhead.png)
-
-- **Token 0 (0.40):** even before any wrong token is emitted, the logit direction is already 40% off. That alone corrupts the greedy pick.
-- **Early spikes to 1.4 (> 1.0):** anti-correlated logits — the head is pushing toward the *opposite* of the correct token. This is the newline-loop trap.
-- **Settling at ~0.7:** once stuck in the degenerate loop, output is consistently far from fp but no longer spiking.
-
----
-
-## GSM8K by config — count beats type
-
-**Takeaway:** keep the quantized-layer count small → fine. Quantize all → broken, no matter which sub-layer.
-
 ![GSM8K across configs](report_charts/02_gsm8k.png)
 
-fp baseline = **0.70**. \* Full-1-bit GSM8K not run standalone; collapse shown by degenerate output (Exp 4) + gemma all-1-bit = 0.0 (Exp 3).
-
 ---
 
-## Where it breaks — depth sweep
+## Full experiment log
 
-**Takeaway:** at equal window size (7 layers each), quantization fragility is U-shaped — both ends of the network tolerate 1-bit, the mid-deep band (14–20) collapses.
+### A. Every GSM8K-scored run, ranked
 
-![Coarse depth sweep](report_charts/05a_depth_sweep.png)
+All 32 runs that produced a GSM8K number, sorted by strict-match. **Bold** = clears the 0.42 Bonsai target. `flex` = flexible-extract; a gap between the two means answer-format damage rather than reasoning damage. Compare rows only within the same calib set *and* the same 1-bit layer count — both dominate the score.
 
-| window | position  | GSM8K     |
-| ------ | --------- | --------: |
-| 0:7    | shallow   |     0.420 |
-| 7:14   | early-mid |     0.164 |
-| 14:21  | mid-deep  | **0.024** |
-| 21:28  | deep      |     0.452 |
+| Exp | Scope | Base | 1-bit layers | Calib | GSM8K strict | flex | ±stderr |
+| --- | ----- | ---- | -----------: | ----- | -----------: | ---: | ------: |
+| 12 | 1-bit 0–3 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.720** | 0.720 | ±0.028 |
+| 8 | 1-bit 24–27 (4L) | stock fp | 4/28 (14%) | wikitext2 | **0.684** | 0.692 | ±0.029 |
+| 10 | 1-bit ends, keep 8–23 fp | stock fp | 12/28 (43%) | metamathqa | **0.680** | 0.688 | ±0.030 |
+| 12 | 1-bit 4–7 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.676** | 0.676 | ±0.030 |
+| 12 | 1-bit 24–27 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.668** | 0.664 | ±0.030 |
+| 1 | 1-bit layer 0 only | stock fp | 1/28 (4%) | wikitext2 | **0.660** | 0.652 | ±0.030 |
+| 8 | 1-bit 0–3 (4L) | stock fp | 4/28 (14%) | wikitext2 | **0.644** | 0.644 | ±0.030 |
+| 12 | 1-bit 16–19 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.640** | 0.640 | ±0.030 |
+| 12 | 1-bit 8–11 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.632** | 0.632 | ±0.031 |
+| 12 | 1-bit 20–23 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.620** | 0.620 | ±0.031 |
+| 5 | 1-bit layers 0–1 | stock fp | 2/28 (7%) | wikitext2 | **0.612** | 0.612 | ±0.031 |
+| 12 | 1-bit 12–15 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.556** | 0.560 | ±0.031 |
+| 7b | 1-bit 7–9 (3L) | stock fp | 3/28 (11%) | wikitext2 | **0.556** | 0.556 | ±0.031 |
+| 8 | 1-bit 4–7 (4L) | stock fp | 4/28 (14%) | wikitext2 | **0.528** | 0.528 | ±0.032 |
+| **13** | **1-bit 24/28, keep 16–19 fp** | stock fp | **24/28 (86%)** | metamathqa | **0.472** | 0.472 | ±0.032 |
+| 7 | 1-bit 21–27 (7L) | stock fp | 7/28 (25%) | wikitext2 | **0.452** | 0.444 | ±0.032 |
+| **18** | **1-bit 24/28, keep 12–15 fp** | stock fp | **24/28 (86%)** | metamathqa | **0.452** | 0.452 | ±0.032 |
+| 7b | 1-bit 10–12 (3L) | stock fp | 3/28 (11%) | wikitext2 | **0.428** | 0.428 | ±0.031 |
+| 7 | 1-bit 0–6 (7L) | stock fp | 7/28 (25%) | wikitext2 | **0.420** | 0.420 | ±0.031 |
+| 8 | 1-bit 8–11 (4L) | stock fp | 4/28 (14%) | wikitext2 | 0.392 | 0.392 | ±0.031 |
+| 7b | 1-bit 13–15 (3L) | stock fp | 3/28 (11%) | wikitext2 | 0.372 | 0.372 | ±0.031 |
+| 16 | 1-bit 24/28, keep 16–19 fp | **QuantX-scaled** | 24/28 (86%) | metamathqa | 0.372 | 0.444 | ±0.031 |
+| 17 | 1-bit 24/28, keep 16–19 fp | **QuantX-rotated** | 24/28 (86%) | metamathqa | 0.328 | 0.384 | ±0.030 |
+| 7b | 1-bit 16–18 (3L) | stock fp | 3/28 (11%) | wikitext2 | 0.320 | 0.308 | ±0.030 |
+| 9 | 1-bit ends, keep 8–23 fp | stock fp | 12/28 (43%) | wikitext2 | 0.272 | 0.280 | ±0.028 |
+| 8 | 1-bit 12–15 (4L) | stock fp | 4/28 (14%) | wikitext2 | 0.268 | 0.272 | ±0.028 |
+| 7b | 1-bit 19–21 (3L) | stock fp | 3/28 (11%) | wikitext2 | 0.212 | 0.200 | ±0.026 |
+| 8 | 1-bit 20–23 (4L) | stock fp | 4/28 (14%) | wikitext2 | 0.208 | 0.208 | ±0.026 |
+| 7 | 1-bit 7–13 (7L) | stock fp | 7/28 (25%) | wikitext2 | 0.164 | 0.164 | ±0.023 |
+| 8 | 1-bit 16–19 (4L) | stock fp | 4/28 (14%) | wikitext2 | 0.120 | 0.276 | ±0.021 |
+| 6 | 1-bit attention only, all 28L | stock fp | 28/28 (100%) | wikitext2 | 0.088 | 0.112 | ±0.018 |
+| 7 | 1-bit 14–20 (7L) | stock fp | 7/28 (25%) | wikitext2 | 0.024 | 0.036 | ±0.010 |
 
-All four windows quantize the same number of layers (7), so this is a fair position comparison. The mid-deep band is the reasoning bottleneck; the last 7 layers are the *most* robust window. Agrees with the drift band (Exp 4), which stays dark at layers ~15–21.
+_Table and all charts regenerate from the raw JSONs: `python3 gen_charts.py` (run list lives in `ALL_RUNS`)._
 
-### Full-network fine sweep — trough at 16–19 (Exp 8)
+### B. Runs with no GSM8K number (diagnostics / other models / broken)
 
-**Takeaway:** finer 4-layer windows tiling *all* 28 layers resolve the U-shape cleanly. Fragility rises from the shallow end, bottoms at **layers 16–19 (GSM8K 0.120)**, then recovers sharply — the last 4 layers are essentially free (0.684 ≈ fp proxy).
-
-![Full-network depth sweep](report_charts/05_fine_sweep.png)
-
-| window | layers | GSM8K     |
-| ------ | ------ | --------: |
-| 0:4    | 0–3    |     0.644 |
-| 4:8    | 4–7    |     0.528 |
-| 8:12   | 8–11   |     0.392 |
-| 12:16  | 12–15  |     0.268 |
-| 16:20  | 16–19  | **0.120** |
-| 20:24  | 20–23  |     0.208 |
-| 24:28  | 24–27  |     0.684 |
-
-**Two things this adds over the coarse sweep:**
-
-1. **The fragile zone is broad (8–23), not a narrow band.** Even 4 mid-layers quantized alone cost heavily (8–11 → 0.39, 16–19 → 0.12). Damage is graded and additive, so protecting a *narrow* band won't recover the model — the whole 8–23 middle needs higher precision.
-2. **Recovery is sharp and late.** 20–23 is still degraded (0.21); only 24–27 snaps back to fp-level. Robust zones are just the two ends (0–7, 24–27). The worst band also *reasons but loses format* — 16–19 strict 0.12 vs flexible 0.28.
-
----
-
-## Inside one layer — the probe that misled us (Exp 1, 5)
-
-**Takeaway:** MLP carries most per-layer error. Real measurement — but it does **not** predict end-task damage (see finding 3).
-
-![Per-sub-layer error, isolated layer 0](report_charts/03_sublayer_error.png)
-
-**Layer 1 is less fragile than layer 0** (isolated, cosine similarity to fp):
-
-![Layer 0 vs 1 fragility](report_charts/04_fragility.png)
-
-| probed layer | layer-out cosine | note                     |
-| :----------- | ---------------: | :----------------------- |
-| layer 0      |            0.900 | reproduces Exp 1 exactly |
-| layer 1      |            0.955 | less fragile             |
-
----
-
-## All 9 experiments
-
-| #   | Script                       | Quant scope                | Result                                     | Status  |
-| --- | ---------------------------- | -------------------------- | ------------------------------------------ | ------- |
-| 1   | `single_layer_experiment.py` | only layer 0               | GSM8K **0.660**                            | ✅ done |
-| 2   | `nanoquant.main`             | middle_half (7–20)         | PPL **19.22**, ARC-c 0.284 (chance)        | ✅ done |
-| 3   | `run_quantize.sh`            | gemma-3-1b, all layers     | PPL **61.21**, GSM8K 0.0, ARC below chance | ✅ done |
-| 4   | `generation_drift_*.py`      | all 1-bit vs float         | **collapse**; dark band at layers 15–21    | ✅ done |
-| 5   | `single_layer_experiment.py` | layers 0–1                 | GSM8K **0.612**; L1 less fragile           | ✅ done |
-| 6   | `single_layer_experiment.py` | attention only, all layers | GSM8K **0.088** — refuted MLP hypothesis   | ✅ done |
-| 7   | `run_depth_sweep_*.sh`       | 7-layer windows            | U-shape 0.42 / 0.16 / 0.024 / 0.45         | ✅ done |
-| 8   | `run_fine_sweep_*.sh`        | 4-layer windows, all 28    | U-shape, trough 16–19 (0.12); ends free    | ✅ done |
-| 9   | `run_protect_band_*.sh`      | 1-bit ends (0–7,24–27), middle fp | GSM8K **0.272** — partial recovery, not full | ✅ done |
+| # | Scope | Calib | Result | Status |
+| --- | ----- | ----- | ------ | ------ |
+| 2 | Qwen3-1.7B middle_half (7–20) | wikitext2 | PPL 19.22, ARC-c at chance — PPL hides collapse | ✅ |
+| 3 | **gemma-3-1b**, all 28 layers | wikitext2 | PPL 61.21, GSM8K 0.0 | ✅ |
+| 4 | Qwen3-1.7B all 1-bit vs fp (generation drift) | — | 0/256 tokens match fp; dark band 15–21 | ✅ |
+| 13b | **gemma-3-1b**, all layers | metamathqa | GSM8K 0.048, PPL 306 — calib can't rescue zero anchor | ✅ |
+| 11 | bpw sweep (0.8 / 0.9) | — | script written, **not run** | ⬜ todo |
+| 14 | eval-only on Exp 13 .pt (HumanEval / MATH-500 / asdiv) | — | **inconclusive** — asdiv 0.0 (metric bug), math500 unregistered task | ⚠️ broken |
+| 15 | eval-only on Exp 13 .pt — **minerva_math**, 7×250 | — | **0.1069 exact / 0.1291 math_verify** — no fp baseline yet | ✅ |
+| 15-fp | same, fp16 baseline (`FP_ONLY=1`) — the retention denominator | — | **not run** | ⬜ todo |
 
 <details>
-<summary><b>Per-experiment detail (click to expand)</b></summary>
+<summary><b>Per-experiment detail</b></summary>
 
-#### 1. Layer-0-only — GSM8K **0.660** / 0.652
+#### Depth sweeps (Exp 7, 7b, 8) — where it breaks under wikitext2
 
-- **Config:** bits=1.0, quant_layers="0", KD on, calib wikitext2/128
-- **Note:** earlier run 0.672 / 0.668 (~1pt variance). MLP up_proj rel-L2 ≈ 0.68 vs attn q/k ≈ 0.25, but layer output stays cos 0.90 → absorbed downstream
-- **Path:** `results/Qwen3-1.7B__layer0__1p0bit/`
+Coarse 7-layer windows: 0:7 = 0.420 · 7:14 = 0.164 · 14:21 = **0.024** · 21:28 = 0.452. Fine 4-layer windows tiling all 28: 0.644 / 0.528 / 0.392 / 0.268 / **0.120** / 0.208 / 0.684 (trough 16–19). Both agree on a U-shape — but Exp 12 later shows this is calibration-driven, not intrinsic.
 
-#### 2. Middle-half (7–20) — PPL **19.22**, ARC-c at chance
+![Fine-window depth sweep](report_charts/05_fine_sweep.png)
 
-- **Config:** `run_quantize.sh`, QUANT_LAYERS="middle_half"
-- **Result:** ARC-c 0.259 / 0.284; ARC-e 0.534 / 0.474
-- **Note:** ARC-challenge at chance while PPL looks fine → perplexity understates damage
+**Exp 7b — 3-layer windows across the mid band** (Jul 20, wikitext2; previously only in `archive/EXPERIMENTS.md`): 7–9 = 0.556 · 10–12 = 0.428 · 13–15 = 0.372 · 16–18 = 0.320 · 19–21 = **0.212**. Monotonic decrease, worst band **19–21** — not 16–19. So the "trough" location moves with window size, another sign the U-shape is a measurement artifact rather than a fixed weak spot. Paths: `results/Qwen3-1.7B__layers{7_10,10_13,13_16,16_19,19_22}__1p0bit/`.
 
-#### 3. gemma-3-1b all-1-bit — PPL **61.21**, GSM8K **0.0**
+#### 9. Protect-the-band (keep 8–23 fp) — 0.272
 
-- **Result:** GSM8K 0.000 / 0.024; ARC-c 0.188 / 0.204; ARC-e 0.392 / 0.348 (both ARC at/below chance)
-- **Log:** `logs/gemma-3-1b-it__all__1p0bit__20260719_072523.log`
+12 layers 1-bit (~35% of weights), middle 8–23 fp. Functional but below the 7-layer robust-window baseline (0:7 = 0.420) — stacking 12 quantized layers costs more than any single window predicts. Established "budget dominates position." Path: `results/Qwen3-1.7B__keep8_23__1p0bit/`.
 
-#### 4. Generation drift — **collapse**, dark band at 15–21
+#### 10. Protect-the-band + MetaMathQA — 0.680
 
-- **Config:** quant_layers="all", GSM8K sample 0, 256 tokens greedy
-- **Result:** degenerate output; 0/256 tokens match. Full layer×token similarity matrix shows a persistent low-similarity band at layers 15–21 + final layer 27; lm_head cos-dist up to 1.40
-- **Path:** `results/generation_drift/`
+Only `--calib_dataset` changed vs Exp 9. 2.5× accuracy at the same compression (~35% weights), no bit-width or scope change. Path: `results/Qwen3-1.7B__keep8_23_metamathqa__1p0bit/`.
 
-#### 5. Two-layer (0–1) — GSM8K **0.612**
+#### 12. Fine sweep under MetaMathQA — U-shape flattens
 
-- **Config:** `--quant_layers "0:2"`
-- **Result:** isolated probe — L0 rel-L2 0.436 / cos 0.900 (reproduces Exp 1); L1 rel-L2 0.296 / cos 0.955 (less fragile)
-- **Path:** `results/Qwen3-1.7B__layers0_2__1p0bit/`
+Every 4-layer window ≥ 0.556; trough 16–19 gains +0.52. Gain scales with prior fragility (robust ends barely move). No band to protect at the 4-layer scope. Paths: `results/Qwen3-1.7B__layers{0_4,…,24_28}_metamathqa__1p0bit/`.
 
-#### 6. Attention-only — GSM8K **0.088** (hypothesis refuted)
+| window | 0–3 | 4–7 | 8–11 | 12–15 | **16–19** | 20–23 | 24–27 |
+| ------ | ---- | ---- | ---- | ----- | --------- | ----- | ----- |
+| Exp 8 (wikitext2) | 0.644 | 0.528 | 0.392 | 0.268 | **0.120** | 0.208 | 0.684 |
+| Exp 12 (metamathqa) | 0.720 | 0.676 | 0.632 | 0.556 | **0.640** | 0.620 | 0.668 |
+| Δ | +0.076 | +0.148 | +0.240 | +0.288 | **+0.520** | +0.412 | −0.016 |
 
-- **Config:** `--quant_layers all --quant_modules attn` (needs `docker compose build` first)
-- **Result:** hypothesis "MLP is the weak point" REFUTED — still collapses. Attention is a minority of params under GQA → little compression for total collapse
-- **Path:** `results/Qwen3-1.7B__all__attn__1p0bit/`
+#### 13. Majority-quantize (keep only 16–19 fp) — 0.472
 
-#### 7. Depth sweep — U-shape, worst mid-deep
+24/28 layers 1-bit (~86%), only the trough 16–19 kept fp, MetaMathQA. Doubling quantized layers 12 → 24 costs 0.680 → 0.472 — still clears target. **Open Q:** under MetaMathQA the trough is no longer specially fragile, so keeping *any* 4 layers fp may score the same — driver is the 24-vs-28 count, not that 16–19 is protected. Path: `results/Qwen3-1.7B__keep16_19_metamathqa__1p0bit/`.
 
-- **Config:** `run_depth_sweep_experiment.sh`, equal 7-layer windows (0:7 / 7:14 / 14:21 / 21:28)
-- **Result:** both ends robust (0.42 / 0.45), mid-deep worst (0.024)
-- **Runtime:** ~30–35 min/window (~2 h total)
+#### 13b. All-layers 1-bit + MetaMathQA (gemma-3-1b) — 0.048
 
-#### 8. Fine sweep (full coverage) — trough 16–19
+Dead model: GSM8K 0.048, wikitext2 ppl 306. Exp 3 (wikitext) was 0.0 — metamathqa lifts it a hair but nowhere near usable. **Calibration domain cannot rescue a zero-anchor model.** Confirms the anchor is mandatory. Log: `logs/gemma-3-1b-it__all__1p0bit__metamathqa__20260723_083841.log`.
 
-- **Config:** `run_fine_sweep_experiment.sh`, equal 4-layer windows tiling all 28 layers (0:4 … 24:28)
-- **Result:** U-shape confirmed with full coverage — 0.644 / 0.528 / 0.392 / 0.268 / **0.120** / 0.208 / 0.684. Trough at 16–19; fragile zone broad (8–23); ends free. Worst band reasons but loses format (strict 0.12 vs flex 0.28)
-- **Note:** an earlier partial (3-layer, 7–21) looked monotonic because it stopped before the tail recovery — full coverage restores the U-shape
-- **Paths:** `results/Qwen3-1.7B__layers{0_4,4_8,…,24_28}__1p0bit/`
+#### 16. QuantX-scaled base, keep 16–19 fp — 0.372 / 0.444
 
-#### 9. Protect-the-band (keep 8–23 fp) — GSM8K **0.272**
+Input = QuantX scaling-only Qwen3-1.7B (`qwen3-1.7b-scaled`, local dir bind-mounted RO), same scope as Exp 13. Compressed size 3.15 GB. Pre-scaling doesn't help NanoQuant's 1-bit path; clears 0.42 on flex only. Path: `results/qwen3-1.7b-scaled__keep16_19_metamathqa__1p0bit/`. Log: `logs/qwen3-1.7b-scaled__keep16_19_metamathqa__1p0bit__20260728_100036.log`.
 
-- **Config:** `--quant_layers "0,1,2,3,4,5,6,7,24,25,26,27"`, bits=1.0, quant_modules=all. 12 layers 1-bit (**43% of blocks, ~35% of weights**); middle 8–23 left fp.
-- **Result:** GSM8K **0.272** strict / **0.280** flex vs fp 0.70.
-- **Read:** the main lever **partially works** — 0.272 is functional, far above the ~0 all-quant collapse (Exp 4) — but it does **not** recover to a usable score, and it lands *below* the 7-layer robust-window baseline (0:7 = 0.420). Stacking 12 quantized layers costs more than any single window predicts in isolation (each end window ≥0.53 alone). **Conclusion: layer count / total budget dominates position.** Position-only protection caps out under 0.42 at real compression → need variable bit-width (Do next #2).
-- **Path:** `results/Qwen3-1.7B__keep8_23__1p0bit/`
+#### 17. QuantX-rotated base, keep 16–19 fp — 0.328 / 0.384
+
+Input = QuantX block-Hadamard **rotation-only** Qwen3-1.7B (`qwen3-1.7b-rotated`), identical scope and recipe to Exp 16 so the scaled-vs-rotated comparison is apples-to-apples. **Worst of the three bases** on both metrics; misses 0.42 on flex too. Per-block PPL degrades ×14.3 end-to-end vs stock's ×8.2, i.e. rotation makes the residual stream *harder* for ADMM to reconstruct at 1 bit, not easier. Path: `results/qwen3-1.7b-rotated__keep16_19_metamathqa__1p0bit/`. Log: `logs/qwen3-1.7b-rotated__keep16_19_metamathqa__1p0bit__20260728_130511.log`.
+
+This answers Exp 16's open question — the loss is not specific to scaling. **Any** QuantX pre-transform of the weight space costs NanoQuant accuracy, and the more aggressive transform (rotation) costs more. See finding 4 above and `report_charts/11_base_transform.png`.
+
+_Run note: Exp 16 pinned `--gsm8k_batch_size 8`; Exp 17 left it on `auto` (probed to 32). Batch size affects throughput, not the score, so the comparison stands — but pin it in future runs for exactness._
+
+#### 18. Anchor position — keep 12–15 fp instead of 16–19 — 0.452
+
+Same as Exp 13, anchor moved from 16–19 to 12–15. **0.452 vs 0.472** — a 0.020 gap against ±0.032 stderr on each, so statistically indistinguishable. Confirms the report's standing hypothesis: the driver is the *count* of fp layers (24 quantized vs 28), not which four are protected. Path: `results/Qwen3-1.7B__keep12_15_metamathqa__1p0bit/`. Logs: `logs/Qwen3-1.7B__keep12_15_metamathqa__1p0bit__2026072*.log`.
+
+#### 14. Extra benchmarks (HumanEval / MATH-500 / ASDiv) — ⚠️ broken
+
+Eval-only runs against the Exp 13 and Exp 12 checkpoints. **Do not cite these numbers.** Two separate causes, both identified from the logs:
+
+1. **`math500` is not a registered lm-eval task** in the container's `lm_eval 0.4.12` — the exact error is `Spec 'math500' is not a registered task/group/tag name or valid YAML path`. It's a task-*name* bug in `14_run_extra_benchmarks.sh`, not an extraction bug.
+2. **`asdiv` returns acc 0.0 / stderr 0.0** on *both* checkpoints — including `layers0_4_metamathqa`, which scores GSM8K 0.720. A model that good cannot be at 0.0 on ASDiv, so this is a genuine metric/answer-extraction mismatch in how the harness scores that task.
+
+Debug runs on the Exp 12 checkpoint show the harness itself is sound: `arc_challenge` returned **acc 0.344 / acc_norm 0.372** (250 samples) — real numbers, correctly extracted. So `eval_benchmarks.py`'s load-and-evaluate path works; only those two task wirings are broken. Logs: `logs/Qwen3-1.7B__{keep16_19,layers0_4}_metamathqa__1p0bit__extra_bench__*.log`.
+
+#### 15. Minerva MATH on the ship config — 0.107 exact / 0.129 math_verify ✅
+
+First working non-GSM8K generative benchmark. Ran the Exp 13 checkpoint (`keep16_19_metamathqa`, 24/28 layers 1-bit) on the `minerva_math` group — 7 subtasks × 250 samples = 1750 problems, harness-default 4-shot, sympy-checked.
+
+| Subtask | exact_match | math_verify |
+|---|---|---|
+| prealgebra | 0.252 ± 0.028 | 0.284 ± 0.029 |
+| algebra | 0.200 ± 0.025 | 0.248 ± 0.027 |
+| counting_and_prob | 0.104 ± 0.019 | 0.116 ± 0.020 |
+| geometry | 0.076 ± 0.017 | 0.104 ± 0.019 |
+| num_theory | 0.056 ± 0.015 | 0.068 ± 0.016 |
+| precalc | 0.032 ± 0.011 | 0.044 ± 0.013 |
+| intermediate_algebra | 0.028 ± 0.010 | 0.040 ± 0.012 |
+| **aggregate (1750)** | **0.1069 ± 0.0071** | **0.1291 ± 0.0077** |
+
+Two things to read here, and one not to:
+
+- **The difficulty gradient survives quantization.** Scores fall monotonically from prealgebra (0.252) to intermediate_algebra (0.028) — a 9× spread that tracks the standard human difficulty ordering of MATH subtasks. A model reduced to pattern-matching would flatten toward uniform noise; this one still discriminates easy from hard, which is the qualitative signal that the fp anchor preserves real reasoning rather than surface form.
+- **`math_verify` > `exact_match` by ~2 points everywhere.** That gap is pure answer-formatting loss (equivalent-but-differently-written answers), not capability. Cite `math_verify` as the capability number and `exact_match` as the strict one.
+- **Do not read this as a retention figure.** There is no fp16 Minerva baseline yet, so "0.129 at 24/28 layers 1-bit" cannot be converted into "x% of dense performance". Qwen3-1.7B's dense MATH accuracy is low in absolute terms to begin with, so the ratio is the only meaningful framing and we don't have its denominator.
+
+Path: `results/Qwen3-1.7B__keep16_19_metamathqa__1p0bit/extra_benchmarks_minerva_math_results.json`. Log: `logs/Qwen3-1.7B__keep16_19_metamathqa__1p0bit__minerva_math__20260729_111606.log`.
+
+_Two harness fixes were needed to get here, both now in the repo:_ the image lacked lm-eval's `math` extra (`minerva_math` builds its prompt templates through sympy/math_verify at **task-load** time and hard-errors without them), and script 15 defaulted to the wrong checkpoint. `sympy` / `math_verify` / `antlr4-python3-runtime==4.11` are baked into the Dockerfile, with an install-if-missing preflight in script 15 so an un-rebuilt image still runs.
+
+#### 1–6. Early diagnostics
+
+- **1. Layer-0-only 0.660** — one layer is essentially free; MLP up_proj carries most per-layer error but layer output stays cos 0.90 (absorbed downstream).
+- **5. Layers 0–1 0.612** — a small budget is survivable; L1 less fragile than L0.
+- **6. Attention-only 0.088** — refutes "MLP is the weak point"; still collapses. Sub-layer choice doesn't predict end-task damage.
+- **2. Middle-half PPL 19 / ARC-c chance** — perplexity hides collapse.
+- **3/4. gemma all-1-bit & drift** — full quantization is dead, not noisy.
 
 </details>
 
 ---
 
-## Why (the analysis, 5 points)
+## Next (goal: max compression at GSM8K ≥ 0.42)
 
-1. Damage **compounds across depth**, not from any single layer (Exp 1 vs 3/4).
-2. Per-sublayer error does **not** predict end-task damage — attention-only still dies (Exp 6).
-3. **Perplexity hides collapse** — track GSM8K/ARC (Exp 2).
-4. Fragility is **U-shaped**, concentrated in a **broad mid band (~8–23), trough at 16–19** (Exp 7, 8), matching the persistent dark band in the drift heatmap (Exp 4). The zone is broad and graded, so a *narrow* protected band won't recover the model. **But position is a marginal-cost map, not a recipe** — quantizing all the "cheap" layers at once (Exp 9) still lands at 0.272, so **layer count / total budget dominates position**. Use the U-shape to *allocate bits*, not to pick a layer subset.
-5. Compare **only within equal window size** — layer count dominates the absolute score.
+1. Minimum fp anchor: keep 3, 2, 1 layer fp under MetaMathQA; determine the floor that still clears 0.42. No code change (`--quant_layers`). **Highest value remaining.**
+2. Sub-1-bit: bits 0.8 / 0.9 on the Exp 13 scope (`11_run_bpw_sweep_experiment.sh`, written but never run).
+3. Qwen3 zero-anchor control: all 28 layers 1-bit on Qwen3-1.7B + MetaMathQA, to replace the gemma-3-1b stand-in for the collapse claim. Cheap, closes the one gap in the budget curve.
+4. Variable bit-width per layer (code change: `bits_per_layer` through `NanoQuantConfigDataclass` → `calculate_ranks` → `compress_block_recon`). Only if 1–3 leave a gap.
 
----
+**Also queued:** fp16 Minerva MATH baseline (`FP_ONLY=1 ./15_run_minerva_math_eval.sh`) — cheap, and it's the missing denominator that turns Exp 15's 0.129 into a retention percentage. Do this before quoting Minerva anywhere external.
 
-## Do next — goal: max compression at GSM8K ≥ 0.42
+**Closed:** anchor position (Exp 18 — interchangeable) · QuantX pre-transform, both scaling and rotation (Exp 16/17 — both hurt; branch dropped) · Minerva MATH wiring (Exp 15 — works; sympy deps were the blocker).
 
-**Target = 0.42 is the Bonsai competitor model's GSM8K.** Goal: match or beat it at maximum compression.
+**Blocked:** `humaneval` / `math500` / `asdiv` (Exp 14) — task-name and metric bugs, unrelated to the Minerva path. Fix before reporting those three.
 
-**Where the bar sits.** Uniform 1-bit holds 0.42 only at *low* compression — 7 robust layers (0:7 = 0.420, 21:28 = 0.452). Stacking 12 layers (Exp 9) already drops to 0.272. So position alone caps out below the goal at real compression; more compression @ 0.42 requires spending bits, not just picking layers.
-
-1. **Cheapest-layers uniform-1bit — no code, run now.** Quantize only the two cheapest 4-layer windows: `--quant_layers "0,1,2,3,24,25,26,27"` (8 layers). Fine sweep says these cost least (0–3 = 0.644, 24–27 = 0.684). Likely ≥0.42 — sets the best no-code reference before the code change, and beats Exp 9 by dropping the costly 4–7 window.
-2. **Variable bit-width per layer — the main lever for max compression @ 0.42.** *Needs code change.* Allocate bits by fragility (the fine sweep *is* the map): ends 0–7 / 24–27 at <1 bit, middle 8–23 higher; minimize average bpw subject to GSM8K ≥ 0.42. Thread a `bits_per_layer` map through `NanoQuantConfigDataclass` → `calculate_ranks` → `compress_block_recon`. Open question: allocation rule (activation error / GSM8K sensitivity / learned budget).
-3. **Bit-width sweep.** `run_bpw_sweep_experiment.sh` — whole model at bits 0.8 / 1.0 / 4.0 / 8.0 (NanoQuant `bits` = continuous low-rank/bpw knob). Maps the cost/quality curve and calibrates the per-layer budget for #2.
-
-_Compare all of the above only within equal bit-budget — layer count and bpw both dominate the absolute score. Scripts written and syntax-checked; #2 pending the code change._
+_Compare only within equal bit-budget **and** same calib set — layer count, bpw, and calibration domain all dominate the score._
 
 ---
 
 <details>
-<summary>Housekeeping notes</summary>
+<summary>Housekeeping</summary>
 
-**Hygiene tasks:**
-- Regenerate charts anytime: `python3 gen_charts.py` → rebuilds all 6 PNGs from raw JSONs.
-
-**Environment / data notes:**
+- Regenerate charts: `python3 gen_charts.py` → rebuilds all PNGs in `report_charts/` from raw JSONs (and, for the per-block PPL panel, from the run logs). Run list for the master chart/table lives in `ALL_RUNS` / `HEADLINE` at the bottom of that file — add new runs there.
+- Chart index: 01/01b drift · 02 configs · 03 sub-layer · 04 fragility · 05/05a depth sweeps · 06 calib lever · 07/08 fine-sweep compare · **09 headline configs ranked** · **10 budget curve** · **11 base transforms** · **12 anchor position**.
 - `results/` nests as `results/results/…` (docker mount artifact); new runs write `results/<run_name>/`.
-- `src/nanoquant/` edits need `docker compose build` before the next run (package installed non-editable).
+- `src/nanoquant/` edits need `docker compose build` before the next run (package installed non-editable), or mount the edited file RO over the installed path (scripts 10/12 do this for the calib-dataset change).
+- Calibration datasets: `wikitext2`, `c4`, `openwebmath`, `proofpile`, plus in-domain math QA `gsm8k`, `metamathqa`, `orca_math`. Select via `--calib_dataset`.
+- **Extra-benchmark eval partly broken** — `asdiv` scores 0.0 (metric mismatch) and `math500` is not a registered lm-eval 0.4.12 task name. `arc_challenge` and `minerva_math` both work, so the harness itself is fine. See Exp 14 detail.
+- **`minerva_math` needs lm-eval's `math` extra** (`sympy`, `math_verify`, `antlr4-python3-runtime==4.11`) — it builds prompt templates at *task-load* time and hard-errors without them. Now in the Dockerfile; script 15 also installs-if-missing so an un-rebuilt image still runs. Rebuild (`docker compose build nanoquant`) to make that preflight a no-op.
+- **fp16 baselines:** `eval_benchmarks.py --fp_baseline` scores the unquantized Hub model on the same tasks (no `.pt`, no calibration) and writes `fp_baseline_<tasks>_results.json` into `results/<model>__fp_baseline/`. Script 15 runs quantized + baseline by default; `SKIP_FP=1` for quantized only, `FP_ONLY=1` for baseline only.
+- **Checkpoints (`.pt`) live on the Lightning studio, not in this repo checkout** — `checkpoints/` is empty locally, so eval-only scripts (14, 15) must run there. They now list what's present when the requested `.pt` is missing.
+- **QuantX-base runs (Exp 16/17):** input is a QuantX scaling-only or rotation-only checkpoint on the Lightning studio (local dir, not a HF id), bind-mounted RO at the same absolute path inside the container. See `16_run_quantize_scaled_keep16_19.sh` and `17_run_quantize_rotated_keep16_19.sh`.
+- **Across different base transforms, compare relative PPL degradation, not absolute PPL** — the transforms shift the pre-quantization starting point (block-0 PPL 19.7 stock / 11.8 scaled / 13.8 rotated), so absolute end PPL ranks them backwards.
 - Old reports archived in `archive/`.
 
 </details>
 
-_NanoQuant · Qwen3-1.7B 1-bit study · consolidated 2026-07-21_
+_NanoQuant · Qwen3-1.7B 1-bit study · consolidated 2026-07-29_

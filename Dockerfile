@@ -49,6 +49,14 @@ COPY src ./src
 COPY LICENSE NOTICE ./
 RUN python -m pip install .
 
+# lm-eval's `math` extra. Needed by the minerva_math task group, which builds its
+# prompt templates via sympy/math_verify at task-load time and hard-errors without
+# them. antlr4-python3-runtime is pinned to 4.11 by lm-eval's sympy parser.
+RUN python -m pip install \
+        sympy \
+        math_verify \
+        "antlr4-python3-runtime==4.11"
+
 # Compile the CUDA kernels. Only needed for fast decode (--use_quant_kernels)
 # and kernel benchmarking; the quantize/eval path is pure PyTorch. Skip with
 # --build-arg BUILD_KERNELS=0 for a quantize-only image.

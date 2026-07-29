@@ -1,0 +1,514 @@
+<style>
+  :root {
+    --paper:#f4f6f9; --surface:#ffffff; --surface-2:#eef1f6;
+    --ink:#151a21; --muted:#5c6773; --faint:#8a94a1; --hair:#e0e5ec;
+    --accent:#2f5fd0; --collapse:#d9452b; --healthy:#1f9d6b; --partial:#c2851a;
+    --shadow:0 1px 2px rgba(20,30,50,.04),0 8px 24px rgba(20,30,50,.06);
+    --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    --maxw:1080px; --read:70ch;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --paper:#0c1016; --surface:#131922; --surface-2:#0f151d;
+      --ink:#e7ecf3; --muted:#9099a6; --faint:#6b7480; --hair:#212a35;
+      --accent:#6f9bff; --collapse:#ff6f52; --healthy:#40c48f; --partial:#e0aa4c;
+      --shadow:0 1px 2px rgba(0,0,0,.3),0 10px 30px rgba(0,0,0,.35);
+    }
+  }
+  :root[data-theme="dark"]{
+    --paper:#0c1016; --surface:#131922; --surface-2:#0f151d;
+    --ink:#e7ecf3; --muted:#9099a6; --faint:#6b7480; --hair:#212a35;
+    --accent:#6f9bff; --collapse:#ff6f52; --healthy:#40c48f; --partial:#e0aa4c;
+    --shadow:0 1px 2px rgba(0,0,0,.3),0 10px 30px rgba(0,0,0,.35);
+  }
+  :root[data-theme="light"]{
+    --paper:#f4f6f9; --surface:#ffffff; --surface-2:#eef1f6;
+    --ink:#151a21; --muted:#5c6773; --faint:#8a94a1; --hair:#e0e5ec;
+    --accent:#2f5fd0; --collapse:#d9452b; --healthy:#1f9d6b; --partial:#c2851a;
+    --shadow:0 1px 2px rgba(20,30,50,.04),0 8px 24px rgba(20,30,50,.06);
+  }
+
+  *{box-sizing:border-box}
+  body{background:var(--paper);color:var(--ink);font-family:var(--sans);
+    line-height:1.6;-webkit-font-smoothing:antialiased;margin:0}
+  .wrap{max-width:var(--maxw);margin:0 auto;padding:0 24px}
+  .read{max-width:var(--read)}
+  h1,h2,h3{text-wrap:balance;line-height:1.12;margin:0}
+  p{margin:0}
+  a{color:var(--accent)}
+  .mono{font-family:var(--mono)}
+  .tnum{font-variant-numeric:tabular-nums}
+  .eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--muted)}
+
+  /* ---- hero ---- */
+  header{border-bottom:1px solid var(--hair);background:
+    linear-gradient(180deg,var(--surface-2),transparent)}
+  .hero{padding:64px 0 48px}
+  .hero .eyebrow{color:var(--accent)}
+  .hero h1{font-size:clamp(30px,5vw,52px);font-weight:680;letter-spacing:-.022em;
+    margin:18px 0 0}
+  .hero h1 em{font-style:normal;color:var(--collapse)}
+  .lede{font-size:clamp(17px,2.1vw,20px);color:var(--muted);margin-top:22px;
+    max-width:62ch}
+  .metarow{display:flex;flex-wrap:wrap;gap:10px 26px;margin-top:30px;
+    font-family:var(--mono);font-size:12.5px;color:var(--muted)}
+  .metarow b{color:var(--ink);font-weight:600}
+
+  section{padding:56px 0;border-bottom:1px solid var(--hair)}
+  .sec-head{margin-bottom:30px}
+  .sec-head h2{font-size:clamp(22px,3vw,30px);font-weight:660;letter-spacing:-.015em}
+  .sec-head .eyebrow{margin-bottom:12px;display:block}
+  .sec-head p{color:var(--muted);margin-top:12px}
+
+  /* ---- findings ledger ---- */
+  .ledger{display:grid;gap:1px;background:var(--hair);
+    border:1px solid var(--hair);border-radius:14px;overflow:hidden}
+  .finding{background:var(--surface);padding:24px 26px;display:grid;
+    grid-template-columns:52px 1fr;gap:8px 20px;align-items:start}
+  .finding .n{font-family:var(--mono);font-size:13px;color:var(--accent);
+    padding-top:3px;letter-spacing:.02em}
+  .finding h3{font-size:18px;font-weight:640;letter-spacing:-.01em}
+  .finding p{color:var(--muted);font-size:15px;margin-top:6px;grid-column:2}
+  .finding .tag{grid-column:2;margin-top:12px}
+
+  .chip{display:inline-block;font-family:var(--mono);font-size:11.5px;
+    letter-spacing:.03em;padding:3px 9px;border-radius:999px;border:1px solid;
+    white-space:nowrap}
+  .c-collapse{color:var(--collapse);border-color:color-mix(in oklab,var(--collapse) 40%,transparent);
+    background:color-mix(in oklab,var(--collapse) 9%,transparent)}
+  .c-healthy{color:var(--healthy);border-color:color-mix(in oklab,var(--healthy) 40%,transparent);
+    background:color-mix(in oklab,var(--healthy) 9%,transparent)}
+  .c-partial{color:var(--partial);border-color:color-mix(in oklab,var(--partial) 42%,transparent);
+    background:color-mix(in oklab,var(--partial) 10%,transparent)}
+  .c-neutral{color:var(--muted);border-color:var(--hair);background:var(--surface-2)}
+
+  /* ---- charts ---- */
+  .card{background:var(--surface);border:1px solid var(--hair);border-radius:14px;
+    box-shadow:var(--shadow);padding:22px 22px 16px}
+  .card h3{font-size:15px;font-weight:640}
+  .card .sub{color:var(--muted);font-size:13px;margin-top:4px}
+  .chartbox{width:100%;overflow-x:auto;margin-top:14px}
+  svg{display:block;max-width:100%;height:auto}
+  .legend{display:flex;flex-wrap:wrap;gap:16px;margin-top:12px;
+    font-family:var(--mono);font-size:12px;color:var(--muted)}
+  .legend span{display:inline-flex;align-items:center;gap:7px}
+  .legend i{width:11px;height:11px;border-radius:3px;display:inline-block}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:22px}
+  @media(max-width:820px){.grid2{grid-template-columns:1fr}}
+
+  .callout{border-left:3px solid var(--collapse);background:var(--surface-2);
+    padding:16px 20px;border-radius:0 10px 10px 0;margin-top:24px}
+  .callout .eyebrow{color:var(--collapse)}
+  .callout p{margin-top:8px;font-size:15px}
+
+  /* ---- experiments table ---- */
+  .tablewrap{overflow-x:auto;border:1px solid var(--hair);border-radius:14px;
+    box-shadow:var(--shadow)}
+  table{border-collapse:collapse;width:100%;font-size:13.5px;min-width:720px}
+  thead th{font-family:var(--mono);font-size:11px;letter-spacing:.06em;
+    text-transform:uppercase;color:var(--muted);text-align:left;font-weight:600;
+    padding:14px 16px;background:var(--surface-2);border-bottom:1px solid var(--hair)}
+  tbody td{padding:13px 16px;border-bottom:1px solid var(--hair);
+    vertical-align:top;background:var(--surface)}
+  tbody tr:last-child td{border-bottom:0}
+  td .exp{font-weight:600}
+  td .scope{color:var(--muted);font-size:12.5px;margin-top:2px}
+  td.res{font-family:var(--mono);font-size:12.5px}
+
+  ul.threads{list-style:none;padding:0;margin:0;display:grid;gap:14px}
+  ul.threads li{display:grid;grid-template-columns:auto 1fr;gap:14px;
+    align-items:start;color:var(--muted);font-size:15px}
+  ul.threads b{color:var(--ink);font-weight:620}
+
+  footer{padding:40px 0 64px;color:var(--faint);font-family:var(--mono);
+    font-size:12px}
+
+  @media (prefers-reduced-motion:no-preference){
+    .draw{stroke-dasharray:var(--len);stroke-dashoffset:var(--len);
+      animation:draw 1.3s ease .2s forwards}
+    @keyframes draw{to{stroke-dashoffset:0}}
+    .rise{transform:scaleY(0);transform-origin:bottom;animation:rise .7s cubic-bezier(.2,.8,.2,1) forwards}
+    @keyframes rise{to{transform:scaleY(1)}}
+  }
+</style>
+
+<header>
+  <div class="wrap hero">
+    <span class="eyebrow">1-bit quantization study · Qwen3-1.7B · NanoQuant</span>
+    <h1>Quantization damage isn't local — it <em>compounds with depth</em>.</h1>
+    <p class="lede">Eight experiments probing where NanoQuant's 1-bit (binary
+      low-rank) quantization hurts a small reasoning model. The finding that held
+      up: what breaks the model isn't <em>which</em> part you quantize — it's
+      <em>how many layers deep</em> the error is allowed to stack.</p>
+    <div class="metarow">
+      <span><b>Model</b> Qwen/Qwen3-1.7B · 28 layers</span>
+      <span><b>Method</b> NanoQuant 1-bit</span>
+      <span><b>Benchmark</b> GSM8K (250, 5-shot)</span>
+      <span><b>Status</b> 6 done · 1 incomplete · 1 queued</span>
+      <span><b>Updated</b> 2026-07-20</span>
+    </div>
+  </div>
+</header>
+
+<section>
+  <div class="wrap">
+    <div class="sec-head read">
+      <span class="eyebrow">What we learned</span>
+      <h2>Four findings, in the order they surfaced</h2>
+      <p>Each experiment tested the next hypothesis the last one raised. Read
+        top to bottom — the story turns at finding 03.</p>
+    </div>
+    <div class="ledger">
+      <div class="finding">
+        <div class="n">F01</div>
+        <div><h3>One quantized layer is nearly free; the whole model collapses.</h3></div>
+        <p>Quantizing a single decoder layer holds GSM8K at 0.66 — indistinguishable
+          from full precision. Quantizing every layer destroys reasoning: output
+          degenerates and accuracy falls to the floor.</p>
+        <div class="tag"><span class="chip c-healthy">1 layer · 0.66</span>
+          <span class="chip c-collapse">all layers · collapse</span></div>
+      </div>
+      <div class="finding">
+        <div class="n">F02</div>
+        <div><h3>The tolerance is a few layers deep, not one.</h3></div>
+        <p>Two quantized layers still score 0.61. Shallow layers survive fully
+          quantized. There's a budget — the model absorbs a small number of
+          quantized layers before accuracy starts to slide.</p>
+        <div class="tag"><span class="chip c-healthy">2 layers · 0.61</span></div>
+      </div>
+      <div class="finding">
+        <div class="n">F03</div>
+        <div><h3>Which sub-layer you quantize doesn't matter. <span style="color:var(--collapse)">(Hypothesis refuted.)</span></h3></div>
+        <p>The activation probe said the MLP was the weak point (2.6× the error of
+          attention per layer). So we kept every MLP in full precision and quantized
+          <em>only</em> attention across all 28 layers. It still collapsed — GSM8K
+          0.088. Per-sub-layer error does not predict end-task damage.</p>
+        <div class="tag"><span class="chip c-collapse">attention-only · 0.088</span></div>
+      </div>
+      <div class="finding">
+        <div class="n">F04</div>
+        <div><h3>Perplexity hides the collapse.</h3></div>
+        <p>A middle-half quantized model reads a "reasonable" perplexity of 19 while
+          its multiple-choice accuracy is already at random chance. Track task
+          accuracy, not perplexity, when judging aggressive quantization.</p>
+        <div class="tag"><span class="chip c-partial">PPL 19 · ARC at chance</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="sec-head read">
+      <span class="eyebrow">The centerpiece · Experiment 5</span>
+      <h2>Error accumulates monotonically with depth</h2>
+      <p>With every layer quantized, we fed the model an identical prompt and
+        measured how far each layer's activations drift from the full-precision
+        model — cosine distance, at the first generated token (pure quantization
+        error, before the two models diverge). Representations start 93% aligned
+        and end up nearly orthogonal.</p>
+    </div>
+    <div class="card">
+      <h3>Activation drift vs. layer depth</h3>
+      <div class="sub">Cosine distance (0 = identical direction, 1 = orthogonal) between
+        1-bit and float activations, per decoder layer. Higher = more corrupted.</div>
+      <div class="chartbox"><svg id="depthChart" viewBox="0 0 960 380" role="img"
+        aria-label="Cosine distance rising with layer depth from 0.07 at layer 0 to about 0.75 at deep layers"></svg></div>
+      <div class="legend">
+        <span><i style="background:var(--accent)"></i>cosine distance @ first token</span>
+        <span style="color:var(--healthy)">shallow: aligned</span>
+        <span style="color:var(--collapse)">deep: near-orthogonal</span>
+      </div>
+    </div>
+    <div class="callout">
+      <span class="eyebrow">Why it collapses</span>
+      <p>By mid-network the 1-bit representations have decorrelated from the true
+        ones; the final layer feeds the output head activations that are effectively
+        random-direction, and greedy decoding falls into a degenerate loop (blank
+        output, 0 of 256 tokens matching the float model). No single layer is the
+        culprit — the damage is distributed and cumulative.</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="sec-head read">
+      <span class="eyebrow">End-task impact</span>
+      <h2>GSM8K across quantization configurations</h2>
+      <p>The two axes we tested — <b>how many layers</b> and <b>which sub-layers</b> —
+        collapse into one story: keep the number of quantized layers small and the
+        model is fine; quantize all layers and it breaks, regardless of sub-layer type.</p>
+    </div>
+    <div class="card">
+      <h3>Strict-match accuracy · Qwen3-1.7B · 1-bit</h3>
+      <div class="sub">Higher is better. The dashed line marks the near-full-precision
+        reference (single-layer quantization).</div>
+      <div class="chartbox"><svg id="gsmChart" viewBox="0 0 960 340" role="img"
+        aria-label="GSM8K accuracy bars: layer 0 only 0.66, layers 0 to 1 0.61, attention only 0.09, all layers near zero"></svg></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="sec-head read">
+      <span class="eyebrow">Inside a single layer · Experiments 1 &amp; 6</span>
+      <h2>The probe that pointed the wrong way</h2>
+      <p>Quantizing one layer in isolation, the MLP projections carry far more
+        activation error than attention. It's a real, reproducible measurement — the
+        isolated probe returns identical numbers across runs. It just doesn't predict
+        what happens when you quantize the whole stack (see finding 03).</p>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <h3>Per-sub-layer error · isolated layer 0</h3>
+        <div class="sub">Relative L2 error vs. full precision. MLP dominates; attention
+          quantizes cleanly.</div>
+        <div class="chartbox"><svg id="subChart" viewBox="0 0 460 300" role="img"
+          aria-label="MLP projections carry 0.5 to 0.68 relative error, attention q and k projections around 0.25"></svg></div>
+      </div>
+      <div class="card">
+        <h3>Layer 0 vs. layer 1 fragility</h3>
+        <div class="sub">Whole-layer output alignment (cosine similarity to float),
+          each quantized in isolation.</div>
+        <div class="chartbox"><svg id="fragChart" viewBox="0 0 460 300" role="img"
+          aria-label="Layer 0 output cosine 0.90, layer 1 output cosine 0.955, layer 1 less fragile"></svg></div>
+        <div class="legend"><span>Deeper isn't always worse — layer 1 is
+          <b style="color:var(--healthy)">&nbsp;less&nbsp;</b> fragile than layer 0.</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="eyebrow">The full log</span>
+      <h2>Eight experiments</h2>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr>
+          <th style="width:26px">#</th><th>Experiment</th><th>Quant scope</th>
+          <th>Key result</th><th style="width:110px">Status</th>
+        </tr></thead>
+        <tbody id="expBody"></tbody>
+      </table>
+    </div>
+    <p style="color:var(--muted);font-size:13px;margin-top:14px" class="read">
+      Baseline note: full-precision GSM8K wasn't run standalone; the single-layer
+      result (~0.66) is the closest proxy. The full-1-bit collapse is evidenced by
+      the degenerate generation in Exp 5 and the gemma-3-1b analog in Exp 4.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="sec-head read">
+      <span class="eyebrow">Method, in brief</span>
+      <h2>How to read these numbers</h2>
+    </div>
+    <div class="read" style="display:grid;gap:16px;color:var(--muted);font-size:15px">
+      <p><b style="color:var(--ink)">NanoQuant 1-bit.</b> Each weight matrix is
+        factorized into two binary (±1) low-rank matrices plus float scales, with
+        per-layer ADMM reconstruction and global knowledge-distillation tuning.
+        Not bitsandbytes/GPTQ.</p>
+      <p><b style="color:var(--ink)">Isolated activation probe (Exp 1, 6).</b> The
+        quantized layer is fed the <em>float</em> layer's input, so its error reflects
+        only that layer's own quantization — comparable across layers.</p>
+      <p><b style="color:var(--ink)">Generation drift (Exp 5).</b> Both models generate
+        independently; the two trajectories diverge after the first token. Only the
+        first-token (prefill) column is pure quantization error — that's the depth
+        curve shown above. Cosine is the fair metric; raw MSE grows with the
+        residual-stream norm, not with error.</p>
+    </div>
+  </div>
+</section>
+
+<section style="border-bottom:0">
+  <div class="wrap">
+    <div class="sec-head read">
+      <span class="eyebrow">What's next</span>
+      <h2>Open threads</h2>
+    </div>
+    <ul class="threads read">
+      <li><span class="chip c-partial">queued</span><span><b>Depth sweep (Exp 8).</b>
+        Quantize sliding windows — layers 0–6, 7–13, 14–20, 21–27 — to locate exactly
+        where in depth the collapse threshold sits. Script ready; ~2–2.5 h to run.</span></li>
+      <li><span class="chip c-neutral">incomplete</span><span><b>Base-model keep-fp (Exp 3).</b>
+        Aborted mid-evaluation, and it used a different base checkpoint than the rest —
+        rerun to completion or drop.</span></li>
+      <li><span class="chip c-neutral">idea</span><span><b>Mixed-precision budget.</b>
+        The real lever the depth story points to: spend more bits on mid/deep layers,
+        find the minimum precision that keeps cumulative error below the collapse
+        threshold.</span></li>
+    </ul>
+  </div>
+</section>
+
+<footer><div class="wrap">NanoQuant · Qwen3-1.7B 1-bit quantization study · generated 2026-07-20</div></footer>
+
+<script>
+(function(){
+  var css=getComputedStyle(document.documentElement);
+  function c(n){return css.getPropertyValue(n).trim();}
+  var COL={accent:c('--accent'),collapse:c('--collapse'),healthy:c('--healthy'),
+    partial:c('--partial'),muted:c('--muted'),hair:c('--hair'),ink:c('--ink')};
+  var SVGNS="http://www.w3.org/2000/svg";
+  function el(t,a){var e=document.createElementNS(SVGNS,t);for(var k in a)e.setAttribute(k,a[k]);return e;}
+  function txt(x,y,s,o){o=o||{};var t=el('text',{x:x,y:y,fill:o.fill||COL.muted,
+    'font-size':o.fs||12,'font-family':'ui-monospace,Menlo,monospace',
+    'text-anchor':o.anchor||'start','font-weight':o.fw||400});
+    if(o.ls)t.setAttribute('letter-spacing',o.ls);t.textContent=s;return t;}
+
+  /* ---------- depth drift line chart ---------- */
+  var depth=[0.070,0.079,0.167,0.188,0.153,0.249,0.261,0.297,0.305,0.293,0.210,
+    0.263,0.246,0.258,0.316,0.329,0.373,0.365,0.428,0.588,0.700,0.716,0.769,
+    0.752,0.673,0.626,0.749,0.753];
+  (function(){
+    var s=document.getElementById('depthChart');if(!s)return;
+    var W=960,H=380,L=54,R=24,T=26,B=52,pw=W-L-R,ph=H-T-B,n=depth.length;
+    var xmax=n-1,ymax=1;
+    function X(i){return L+(i/xmax)*pw;}
+    function Y(v){return T+ph-(v/ymax)*ph;}
+    [0,.25,.5,.75,1].forEach(function(g){
+      s.appendChild(el('line',{x1:L,y1:Y(g),x2:L+pw,y2:Y(g),stroke:COL.hair,'stroke-width':1}));
+      s.appendChild(txt(L-10,Y(g)+4,g.toFixed(2),{anchor:'end'}));
+    });
+    // threshold band label
+    s.appendChild(txt(L,T-10,'COSINE DISTANCE',{fs:11,ls:'.08em',fill:COL.muted}));
+    var d='';depth.forEach(function(v,i){d+=(i?'L':'M')+X(i).toFixed(1)+' '+Y(v).toFixed(1)+' ';});
+    // area
+    var area=d+'L'+X(xmax).toFixed(1)+' '+Y(0)+' L'+X(0).toFixed(1)+' '+Y(0)+' Z';
+    var grad=el('linearGradient',{id:'g1',x1:0,y1:0,x2:0,y2:1});
+    grad.appendChild(el('stop',{offset:'0%','stop-color':COL.accent,'stop-opacity':.22}));
+    grad.appendChild(el('stop',{offset:'100%','stop-color':COL.accent,'stop-opacity':0}));
+    var defs=el('defs',{});defs.appendChild(grad);s.appendChild(defs);
+    s.appendChild(el('path',{d:area,fill:'url(#g1)'}));
+    var line=el('path',{d:d,fill:'none',stroke:COL.accent,'stroke-width':2.6,
+      'stroke-linejoin':'round','stroke-linecap':'round'});
+    s.appendChild(line);
+    try{var len=line.getTotalLength();line.setAttribute('class','draw');
+      line.style.setProperty('--len',len);}catch(e){}
+    // endpoint markers
+    depth.forEach(function(v,i){
+      var col=v<.3?COL.healthy:(v<.55?COL.partial:COL.collapse);
+      s.appendChild(el('circle',{cx:X(i),cy:Y(v),r:i===0||i===n-1?4.5:2.4,
+        fill:col,stroke:c('--surface'),'stroke-width':i===0||i===n-1?1.5:0}));
+    });
+    // annotations
+    s.appendChild(txt(X(0)+8,Y(depth[0])-8,'layer 0 · 0.07',{fill:COL.healthy,fw:600}));
+    s.appendChild(txt(X(n-1)-6,Y(depth[n-1])-12,'layer 27 · 0.75',{fill:COL.collapse,fw:600,anchor:'end'}));
+    // x ticks
+    [0,7,14,21,27].forEach(function(i){
+      s.appendChild(txt(X(i),H-20,'L'+i,{anchor:'middle'}));});
+    s.appendChild(txt(L+pw/2,H-4,'decoder layer (shallow → deep)',{anchor:'middle',fill:COL.muted}));
+  })();
+
+  /* ---------- gsm8k bars ---------- */
+  var gsm=[
+    {k:'Layer 0 only',v:0.660,c:COL.healthy,note:'1 layer'},
+    {k:'Layers 0–1',v:0.612,c:COL.healthy,note:'2 layers'},
+    {k:'Attention-only',v:0.088,c:COL.collapse,note:'all layers · mlp fp'},
+    {k:'All layers',v:0.004,c:COL.collapse,note:'collapse · see note'}
+  ];
+  (function(){
+    var s=document.getElementById('gsmChart');if(!s)return;
+    var W=960,H=340,L=150,R=70,T=20,B=44,pw=W-L-R,ph=H-T-B,n=gsm.length;
+    var xmax=0.72;
+    function X(v){return L+(v/xmax)*pw;}
+    var bh=Math.min(46,ph/n*0.62),gap=(ph-bh*n)/(n+1);
+    [0,.2,.4,.6].forEach(function(g){
+      s.appendChild(el('line',{x1:X(g),y1:T,x2:X(g),y2:T+ph,stroke:COL.hair,'stroke-width':1}));
+      s.appendChild(txt(X(g),T+ph+26,g.toFixed(1),{anchor:'middle'}));
+    });
+    // reference line at 0.66
+    var rx=X(0.66);
+    s.appendChild(el('line',{x1:rx,y1:T-2,x2:rx,y2:T+ph,stroke:COL.muted,
+      'stroke-width':1.4,'stroke-dasharray':'5 5'}));
+    s.appendChild(txt(rx,T-6,'≈ full precision',{anchor:'middle',fill:COL.muted,fs:11}));
+    gsm.forEach(function(d,i){
+      var y=T+gap+i*(bh+gap);
+      s.appendChild(txt(L-14,y+bh/2-3,d.k,{anchor:'end',fill:COL.ink,fs:13.5,fw:600}));
+      s.appendChild(txt(L-14,y+bh/2+13,d.note,{anchor:'end',fill:COL.muted,fs:11}));
+      s.appendChild(el('rect',{x:L,y:y,width:pw,height:bh,rx:6,fill:COL.hair,opacity:.4}));
+      var w=Math.max(3,X(d.v)-L);
+      var bar=el('rect',{x:L,y:y,width:w,height:bh,rx:6,fill:d.c,class:'rise'});
+      bar.style.animationDelay=(i*90)+'ms';s.appendChild(bar);
+      s.appendChild(txt(L+w+10,y+bh/2+4,d.v.toFixed(3),{fill:d.c,fw:700,fs:14}));
+    });
+    s.appendChild(txt(L+pw/2,H-6,'GSM8K strict-match accuracy',{anchor:'middle',fill:COL.muted}));
+  })();
+
+  /* ---------- per-sublayer error bars ---------- */
+  var sub=[
+    {k:'mlp.up_proj',v:0.682,g:'mlp'},{k:'mlp.down_proj',v:0.672,g:'mlp'},
+    {k:'attn.v_proj',v:0.518,g:'attn'},{k:'attn.o_proj',v:0.473,g:'attn'},
+    {k:'attn.q_proj',v:0.260,g:'attn'},{k:'attn.k_proj',v:0.242,g:'attn'}
+  ];
+  (function(){
+    var s=document.getElementById('subChart');if(!s)return;
+    var W=460,H=300,L=110,R=44,T=12,B=34,pw=W-L-R,ph=H-T-B,n=sub.length;
+    var xmax=0.75;function X(v){return L+(v/xmax)*pw;}
+    var bh=Math.min(26,ph/n*0.6),gap=(ph-bh*n)/(n+1);
+    [0,.25,.5,.75].forEach(function(g){
+      s.appendChild(el('line',{x1:X(g),y1:T,x2:X(g),y2:T+ph,stroke:COL.hair,'stroke-width':1}));
+      s.appendChild(txt(X(g),T+ph+22,g.toFixed(2),{anchor:'middle',fs:11}));});
+    sub.forEach(function(d,i){
+      var y=T+gap+i*(bh+gap),col=d.g==='mlp'?COL.collapse:COL.accent;
+      s.appendChild(txt(L-10,y+bh/2+4,d.k,{anchor:'end',fill:COL.ink,fs:12}));
+      var w=Math.max(2,X(d.v)-L);
+      var bar=el('rect',{x:L,y:y,width:w,height:bh,rx:5,fill:col,class:'rise'});
+      bar.style.animationDelay=(i*70)+'ms';s.appendChild(bar);
+      s.appendChild(txt(L+w+8,y+bh/2+4,d.v.toFixed(2),{fill:col,fw:600,fs:12}));
+    });
+    s.appendChild(txt(X(0.375),H-4,'relative L2 error',{anchor:'middle',fs:11}));
+  })();
+
+  /* ---------- layer 0 vs 1 fragility (cosine sim dials) ---------- */
+  (function(){
+    var s=document.getElementById('fragChart');if(!s)return;
+    var data=[{k:'Layer 0',v:0.900,c:COL.partial},{k:'Layer 1',v:0.955,c:COL.healthy}];
+    var W=460,H=300,cx=[140,320],cy=150,rad=62;
+    data.forEach(function(d,i){
+      var x=cx[i];
+      s.appendChild(el('circle',{cx:x,cy:cy,r:rad,fill:'none',stroke:COL.hair,'stroke-width':12}));
+      var circ=2*Math.PI*rad,off=circ*(1-d.v);
+      var arc=el('circle',{cx:x,cy:cy,r:rad,fill:'none',stroke:d.c,'stroke-width':12,
+        'stroke-linecap':'round','stroke-dasharray':circ,'stroke-dashoffset':off,
+        transform:'rotate(-90 '+x+' '+cy+')'});
+      s.appendChild(arc);
+      s.appendChild(txt(x,cy-2,d.v.toFixed(3),{anchor:'middle',fill:COL.ink,fs:22,fw:700}));
+      s.appendChild(txt(x,cy+18,'cos sim',{anchor:'middle',fs:11}));
+      s.appendChild(txt(x,cy+rad+30,d.k,{anchor:'middle',fill:COL.ink,fs:13,fw:600}));
+    });
+  })();
+
+  /* ---------- experiments table ---------- */
+  var exps=[
+    {n:1,e:'Single-layer probe',s:'Only layer 0 · rest fp',r:'GSM8K 0.660 · isolated probe reproducible',st:'done',cl:'c-healthy'},
+    {n:2,e:'Middle-half 1-bit',s:'Layers 7–20',r:'PPL 19.2 · ARC-c 0.284 (chance)',st:'done',cl:'c-partial'},
+    {n:3,e:'Base keep-fp',s:'All except layer 0 · Base model',r:'aborted mid-eval',st:'incomplete',cl:'c-neutral'},
+    {n:4,e:'gemma-3-1b all 1-bit',s:'All layers',r:'PPL 61 · GSM8K 0.0 · ARC below chance',st:'done',cl:'c-collapse'},
+    {n:5,e:'Generation drift',s:'All 1-bit vs float',r:'collapse · cos-dist 0.07→0.75 with depth',st:'done',cl:'c-collapse'},
+    {n:6,e:'Two-layer probe',s:'Layers 0–1',r:'GSM8K 0.612 · layer 1 less fragile',st:'done',cl:'c-healthy'},
+    {n:7,e:'Attention-only 1-bit',s:'Attention · all layers · mlp fp',r:'GSM8K 0.088 · hypothesis refuted',st:'done',cl:'c-collapse'},
+    {n:8,e:'Depth sweep',s:'Sliding windows 0:7 … 21:28',r:'queued · ~2–2.5 h',st:'queued',cl:'c-partial'}
+  ];
+  (function(){
+    var b=document.getElementById('expBody');if(!b)return;
+    exps.forEach(function(x){
+      var tr=document.createElement('tr');
+      tr.innerHTML='<td class="mono" style="color:var(--muted)">'+x.n+'</td>'+
+        '<td><div class="exp">'+x.e+'</div></td>'+
+        '<td><div class="scope">'+x.s+'</div></td>'+
+        '<td class="res">'+x.r+'</td>'+
+        '<td><span class="chip '+x.cl+'">'+x.st+'</span></td>';
+      b.appendChild(tr);
+    });
+  })();
+})();
+</script>
