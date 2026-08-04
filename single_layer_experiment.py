@@ -43,6 +43,8 @@ from nanoquant.utils.eval_utils import evaluate_model
 from nanoquant.utils.load_utils import load_tokenizer
 from nanoquant.utils.utils import (
     cleanup_memory,
+    compute_model_bits,
+    format_model_bits,
     get_decoder_layers,
     resolve_layers_to_quantize,
 )
@@ -65,6 +67,15 @@ def parse_args():
                    help="Which sub-layers to quantize within each layer: "
                         "all | attn (self_attn.* only) | mlp (mlp.* only).")
     p.add_argument("--bits", type=float, default=1.0)
+    p.add_argument("--int4_layers", default="",
+                   help="Decoder layers to quantize to group-wise INT4 (4.25 bpw) instead of "
+                        "1-bit binary factorization. Same spec syntax as --quant_layers, except "
+                        "that empty means NONE rather than all. Takes precedence over "
+                        "--quant_layers. Note 'a:b' is half-open, so use '16,17,18,19' or '16:20'.")
+    p.add_argument("--int4_group_size", type=int, default=128,
+                   help="INT4 group size along in_features; must divide in_features exactly.")
+    p.add_argument("--int4_method", default="rtn", choices=["rtn"],
+                   help="INT4 quantization method.")
     p.add_argument("--seqlen", type=int, default=2048)
     p.add_argument("--num_calib_samples", type=int, default=128)
     p.add_argument("--calib_dataset", default="wikitext2")
@@ -553,6 +564,9 @@ def main():
     print(f"   model_id     : {args.model_id}")
     print(f"   quant_layers : {quant_scope} (only these layers quantized)")
     print(f"   bits         : {args.bits}")
+    if args.int4_layers:
+        print(f"   int4_layers  : {args.int4_layers} "
+              f"(group_size={args.int4_group_size}, method={args.int4_method})")
     print(f"   gsm8k        : limit={args.gsm8k_limit}, fewshot={args.gsm8k_fewshot}")
     print(f"   output_dir   : {out_dir}")
     print("=" * 63)
@@ -568,6 +582,9 @@ def main():
         device_map="cpu",
         quant_layers=quant_scope,  # quantize ONLY these indices
         quant_modules=args.quant_modules,  # all | attn | mlp
+        int4_layers=args.int4_layers,  # these go to 4-bit instead of 1-bit
+        int4_group_size=args.int4_group_size,
+        int4_method=args.int4_method,
         tune_model=not args.no_tune_model,
     )
 
@@ -583,6 +600,13 @@ def main():
     q_model = nanoquant_model.model
     while isinstance(q_model, NanoQuantModel):
         q_model = q_model.model
+
+    # Measure the real stored size. With mixed precision this is not inferable from
+    # --bits, which is a rank budget rather than a bit width.
+    try:
+        print(format_model_bits(compute_model_bits(q_model)))
+    except Exception as e:  # noqa: BLE001 - accounting must never sink a run
+        print(f"[WARN] size accounting failed (non-fatal): {e}")
     cleanup_memory()
 
     if args.qmodel_path and not os.path.exists(args.qmodel_path):

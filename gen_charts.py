@@ -663,6 +663,127 @@ def chart_anchor_position():
     plt.close(fig)
 
 
+# ---------------------------------------------------------------- 14. Minerva MATH (Exp 15)
+MINERVA_FP = "Qwen3-1.7B__fp_baseline/fp_baseline_minerva_math_results.json"
+MINERVA_Q = "Qwen3-1.7B__keep16_19_metamathqa__1p0bit/extra_benchmarks_minerva_math_results.json"
+MV = "math_verify,none"
+# GSM8K for the same two models, for the benchmark-choice contrast. The fp number is
+# the same 0.700 constant used by every other chart here; the 1-bit side is read from
+# the Exp 13 checkpoint's own results file.
+GSM8K_FP = 0.700
+
+SUBTASK_LABELS = {
+    "algebra": "algebra",
+    "counting_and_prob": "counting & prob",
+    "geometry": "geometry",
+    "intermediate_algebra": "intermediate algebra",
+    "num_theory": "number theory",
+    "prealgebra": "prealgebra",
+    "precalc": "precalculus",
+}
+
+
+def chart_minerva():
+    """Exp 15: per-subtask fp16 vs 1-bit on Minerva MATH, and the retention gradient.
+
+    Two things the 33% aggregate hides. First, retention is nowhere near uniform
+    across the seven subtasks. Second, it tracks how well the dense model did to
+    begin with -- the harder the subtask, the larger the share quantization
+    destroys -- which is exactly why GSM8K (grade-school, and the calibration
+    domain) reads ~2x more favourable than competition math.
+    """
+    import numpy as np
+
+    fp, q = load(MINERVA_FP), load(MINERVA_Q)
+    gsm_q = gsm8k_strict(load("Qwen3-1.7B__keep16_19_metamathqa__1p0bit/experiment_results.json"))
+
+    rows = sorted(
+        ((SUBTASK_LABELS.get(k[len("minerva_math_"):], k), fp[k][MV], q[k][MV])
+         for k in fp if k.startswith("minerva_math_")),
+        key=lambda r: r[1],
+        reverse=True,
+    )
+    agg = ("ALL (1750)", fp["minerva_math"][MV], q["minerva_math"][MV])
+
+    fig, (ax, ax2) = plt.subplots(1, 2, figsize=(13, 5.2),
+                                  gridspec_kw={"width_ratios": [1.25, 1]})
+
+    # --- left: paired bars per subtask, aggregate offset below a gap -------------
+    labels = [r[0] for r in rows] + [agg[0]]
+    ys = list(range(len(rows))) + [len(rows) + 0.6]
+    h, off = 0.36, 0.20
+    for y, (_, v_fp, v_q) in zip(ys, rows + [agg]):
+        ax.barh(y - off, v_fp, h, color=BLUE)
+        ax.barh(y + off, v_q, h, color=ACCENT)
+        ax.text(v_fp + 0.008, y - off, f"{v_fp:.3f}", va="center", fontsize=8.5, color=INK)
+        ax.text(v_q + 0.008, y + off, f"{v_q:.3f}", va="center", fontsize=8.5, color=INK)
+
+    # Two series, so a legend is always present; the value labels above are the
+    # secondary encoding, so identity is never colour-alone. Patch proxies rather
+    # than empty barh calls -- an empty container carries no colour and both
+    # entries come out the same hue.
+    from matplotlib.patches import Patch
+    ax.set_yticks(ys)
+    ax.set_yticklabels(labels)
+    ax.get_yticklabels()[-1].set_fontweight("bold")
+    ax.invert_yaxis()
+    ax.set_xlim(0, 0.78)
+    ax.set_xlabel("Minerva MATH accuracy (math_verify, 250/subtask, 4-shot)")
+    ax.set_title("Quantization damage is uneven across math subtasks",
+                 loc="left", weight="bold", fontsize=10.5)
+    # Below the axes: the bars reach far enough right at every row that an in-plot
+    # legend would sit on top of one of them.
+    ax.legend(
+        handles=[Patch(facecolor=BLUE, label="fp16 baseline"),
+                 Patch(facecolor=ACCENT, label="1-bit, 24/28 layers (Exp 13)")],
+        loc="upper left", bbox_to_anchor=(0, -0.13), ncol=2, frameon=False, fontsize=9,
+    )
+
+    # --- right: retention vs dense score, i.e. the difficulty gradient -----------
+    base = np.array([r[1] for r in rows])
+    ret = np.array([r[2] / r[1] for r in rows])
+    agg_ret = agg[2] / agg[1]
+    gsm_ret = gsm_q / GSM8K_FP
+
+    ax2.scatter(base, ret, s=64, color=INK, zorder=3)
+    # Label offsets are explicit rather than uniform: the points cluster, and the
+    # two reference-line captions occupy the right half at y ~0.30 and ~0.69.
+    label_pos = {
+        "prealgebra": (0, 10, "center"),
+        "algebra": (0, -17, "center"),
+        "geometry": (0, 10, "center"),
+        "counting & prob": (0, -17, "center"),
+        "number theory": (0, -17, "center"),
+        "precalculus": (0, -17, "center"),
+        # below-left: centred would overflow the left spine, and to the right it
+        # runs into the "counting & prob" caption
+        "intermediate algebra": (-14, -17, "left"),
+    }
+    for (lab, _, _), x, y in zip(rows, base, ret):
+        dx, dy, ha = label_pos.get(lab, (0, 10, "center"))
+        ax2.annotate(lab, (x, y), textcoords="offset points", xytext=(dx, dy),
+                     ha=ha, fontsize=8.5, color=INK)
+
+    ax2.axhline(agg_ret, color=ACCENT, ls="--", lw=1.2)
+    ax2.text(0.735, agg_ret - 0.030, f"Minerva MATH overall {agg_ret:.2f}",
+             color=ACCENT, fontsize=8.5, ha="right")
+    ax2.axhline(gsm_ret, color=MUTED, ls="--", lw=1)
+    ax2.text(0.735, gsm_ret + 0.015, f"GSM8K {gsm_ret:.2f} — same checkpoint",
+             color=MUTED, fontsize=8.5, ha="right")
+
+    r = float(np.corrcoef(base, ret)[0, 1])
+    ax2.set_xlim(0.09, 0.75)
+    ax2.set_ylim(0, 0.78)
+    ax2.set_xlabel("fp16 accuracy on that subtask  (left = harder)")
+    ax2.set_ylabel("retention  (1-bit / fp16)")
+    ax2.set_title(f"The harder the subtask, the less survives  (r = {r:.2f})",
+                  loc="left", weight="bold", fontsize=10.5)
+
+    fig.tight_layout()
+    fig.savefig(OUT / "13_minerva.png")
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     chart_depth_drift()
     chart_lmhead()
@@ -678,6 +799,7 @@ if __name__ == "__main__":
     chart_budget_curve()
     chart_base_transform()
     chart_anchor_position()
+    chart_minerva()
     print("charts written to", OUT)
     for p in sorted(OUT.glob("*.png")):
         print(" ", p.name)

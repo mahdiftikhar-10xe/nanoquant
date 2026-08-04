@@ -63,6 +63,12 @@ class NanoQuantConfigDataclass:
     # module selection: which sub-layers within each quantized decoder layer to
     # factorize. "all" | "attn" (self_attn.* only) | "mlp" (mlp.* only).
     quant_modules: str = "all"
+    # mixed precision: decoder layers to quantize to group-wise INT4 (4.25 bpw)
+    # instead of 1-bit binary factorization. Same spec syntax as quant_layers,
+    # except "" means NONE rather than all. Takes precedence over quant_layers.
+    int4_layers: str = ""
+    int4_group_size: int = 128
+    int4_method: str = "rtn"
     # tune_nonfact
     tune_nonfact: bool = True
     nonfact_lr: float = 1e-4
@@ -484,7 +490,12 @@ class NanoQuantModel(nn.Module, PyTorchModelHubMixin):
                 f"- **Calibration Strategy**: {self._nanoquant_config.calib_strategy}",
                 f"- **ADMM Type**: {self._nanoquant_config.admm_type}",
                 f"- **ADMM Reg**: {self._nanoquant_config.admm_reg}",
-            ]) + "\n",
+                f"- **Quantized Layers**: {self._nanoquant_config.quant_layers}",
+            ] + ([
+                f"- **INT4 Layers**: {self._nanoquant_config.int4_layers} "
+                f"(group_size={self._nanoquant_config.int4_group_size}, "
+                f"method={self._nanoquant_config.int4_method})",
+            ] if self._nanoquant_config.int4_layers else [])) + "\n",
 
             # Usage
             "## Usage\n\n"

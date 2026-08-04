@@ -5,6 +5,7 @@ import inspect
 import os
 import time
 from collections import OrderedDict
+from itertools import chain
 from typing import Any, Dict, List
 
 import torch
@@ -218,7 +219,15 @@ def get_compressed_state_dict(model: nn.Module):
     Generates a state_dict, forcing NanoQuantLinear modules to use their
     custom packing logic.
     """
+    from ..modules.int4_linear import NanoQuantInt4Linear
     from ..modules.linear import NanoQuantLinear
+
+    # Both quantizers must be routed through pass 2. For NanoQuantLinear that is
+    # about packing; for NanoQuantInt4Linear it is a correctness requirement --
+    # `qweight` is a buffer, and pass 1 walks named_parameters(), which never
+    # yields buffers, so the packed weights would be missing from the checkpoint
+    # entirely.
+    quant_types = (NanoQuantLinear, NanoQuantInt4Linear)
 
     final_state_dict = OrderedDict()
 
@@ -227,14 +236,14 @@ def get_compressed_state_dict(model: nn.Module):
         module_path = name.rsplit('.', 1)[0]
         try:
             module = model.get_submodule(module_path)
-            if not isinstance(module, NanoQuantLinear):
+            if not isinstance(module, quant_types):
                 final_state_dict[name] = param.data
         except AttributeError:
             final_state_dict[name] = param.data
 
     # 2. Iterate through custom modules and add using custom state_dict
     for name, mod in model.named_modules():
-        if isinstance(mod, NanoQuantLinear):
+        if isinstance(mod, quant_types):
             module_state_dict = mod.state_dict(prefix=name + '.')
             final_state_dict.update(module_state_dict)
 
@@ -317,6 +326,7 @@ def load_compressed_model(model_name_or_path: str, checkpoint_path: str, seqlen:
     sd = _load_and_process_state_dict(checkpoint_path, dtype)
 
     def convert_layers(m: nn.Module):
+        from ..modules.int4_linear import NanoQuantInt4Linear
         from ..modules.linear import NanoQuantLinear
         for name, module in m.named_modules():
             if type(module) is nn.Linear and "lm_head" not in name:
@@ -325,22 +335,65 @@ def load_compressed_model(model_name_or_path: str, checkpoint_path: str, seqlen:
                     module.__class__ = NanoQuantLinear
                     rank = sd[base + "V"].shape[0]
                     module.init_for_inference(rank=rank, has_scale_mid=has_mid_scale)
+                elif any((base + k) in sd for k in ("qweight", "scales", "qzeros")):
+                    # Group-wise INT4. group_size is derived from the checkpoint
+                    # rather than from quant_config on purpose: the config is rebuilt
+                    # from CLI args on the re-eval path, so a config-carried
+                    # group_size could silently disagree with the stored tensors.
+                    absent = [k for k in ("qweight", "scales", "qzeros") if (base + k) not in sd]
+                    if absent:
+                        # Detecting on any one key rather than on `qweight` alone is
+                        # what makes this reachable: keying off `qweight` would mean a
+                        # checkpoint missing exactly that tensor silently stayed a
+                        # plain nn.Linear, and a checkpoint missing only `scales`
+                        # would die on a bare KeyError below.
+                        raise RuntimeError(
+                            f"Layer '{name}' has a partial INT4 tensor set in the checkpoint; "
+                            f"missing {absent}. The checkpoint is corrupt or was written by "
+                            f"an incompatible version.")
+                    module.__class__ = NanoQuantInt4Linear
+                    n_groups = sd[base + "scales"].shape[1]
+                    module.init_for_inference(group_size=module.in_features // n_groups)
 
     print("INFO: Converting layers to compressed format...")
     convert_layers(model)
 
+    def _assert_int4_keys_loaded(incompatible):
+        """Make a missing INT4 tensor loud instead of silent.
+
+        Wrong *shapes* already raise: the shape check populates `error_msgs` and
+        `load_state_dict` raises on those regardless of `strict`. Missing keys do
+        not -- the return value is otherwise discarded here, and the leftover-meta
+        guard below is extended to buffers only as a second line of defence. An
+        unloaded `qweight` would otherwise survive as uninitialized data and give a
+        model that runs and produces plausible-but-wrong logits.
+
+        Deliberately scoped to the INT4 tensors, so checkpoints that load fine on
+        the binary path today cannot start failing here.
+        """
+        if incompatible is None:
+            return
+        missing = [
+            k for k in getattr(incompatible, "missing_keys", ())
+            if k.rsplit(".", 1)[-1] in ("qweight", "scales", "qzeros")
+        ]
+        if missing:
+            raise RuntimeError(
+                f"INT4 tensors missing from the checkpoint ({len(missing)} keys); the "
+                f"checkpoint does not match the model structure. Examples: {missing[:10]}")
+
     print("INFO: Loading weights into the model...")
     if meta_init:
         try:
-            model.load_state_dict(sd, strict=False, assign=True)
+            _assert_int4_keys_loaded(model.load_state_dict(sd, strict=False, assign=True))
         except TypeError:
             # assign=True unsupported -> guaranteed fallback path
             model = AutoModelForCausalLM.from_config(config)
             convert_layers(model)
-            model.load_state_dict(sd, strict=False)
+            _assert_int4_keys_loaded(model.load_state_dict(sd, strict=False))
             meta_init = False
     else:
-        model.load_state_dict(sd, strict=False)
+        _assert_int4_keys_loaded(model.load_state_dict(sd, strict=False))
 
     # Handle tied / missing lm_head weights (common when output head tied to embeddings)
     if meta_init and hasattr(model, "tie_weights"):
@@ -372,7 +425,22 @@ def load_compressed_model(model_name_or_path: str, checkpoint_path: str, seqlen:
             model.lm_head.bias = nn.Parameter(torch.zeros(model.lm_head.weight.shape[0], device="cpu", dtype=dtype))
 
     if meta_init:
-        leftover = [n for n, p in model.named_parameters() if getattr(p, "is_meta", False)]
+        # Persistent buffers are included because INT4 stores `qweight` as a buffer;
+        # walking only parameters would let an unloaded packed weight through
+        # unnoticed. Non-persistent buffers must be excluded: they are never in a
+        # checkpoint by construction (rotary_emb.inv_freq, and the i_norm/o_norm
+        # calibration stats), so including them would fail every single load.
+        def _persistent_buffers():
+            for mod_name, mod in model.named_modules():
+                for bname, buf in mod.named_buffers(recurse=False):
+                    if buf is None or bname in mod._non_persistent_buffers_set:
+                        continue
+                    yield (f"{mod_name}.{bname}" if mod_name else bname), buf
+
+        leftover = [
+            n for n, t in chain(model.named_parameters(), _persistent_buffers())
+            if getattr(t, "is_meta", False)
+        ]
         if leftover:
             raise RuntimeError("Model still has meta parameters after loading (missing weights). "
                                f"Example keys: {leftover[:10]}")

@@ -7,7 +7,8 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm, trange
 
-from ..core.compress_block import factorize_and_replace, tune_fact, tune_nonfact
+from ..core.compress_block import (factorize_and_replace, quantize_int4_and_replace, tune_fact, tune_nonfact)
+from ..modules.int4_linear import NanoQuantInt4Linear
 from ..modules.linear import NanoQuantLinear
 from ..optimi import AdamW
 from ..utils.eval_utils import evaluate_ppl_after_block
@@ -61,9 +62,27 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
     quant_indices = resolve_layers_to_quantize(
         len(q_blocks), quant_config.get("quant_layers", "all")
     )
-    skipped = sorted(set(range(len(q_blocks))) - quant_indices)
+    # resolve which decoder layers go to group-wise INT4 instead of 1-bit binary.
+    # The empty-string guard is essential: resolve_layers_to_quantize opens with
+    # `spec = (spec or "all").strip()`, so passing "" straight through would
+    # resolve to *every* layer and silently turn every existing 1-bit run into an
+    # INT4 run. The ""->"all" behaviour is relied on by quant_layers, so the guard
+    # belongs here and not in the shared helper.
+    int4_spec = (quant_config.get("int4_layers") or "").strip()
+    int4_indices = (
+        resolve_layers_to_quantize(len(q_blocks), int4_spec) if int4_spec else set()
+    )
+    # INT4 wins over binary. quant_layers defaults to "all", so int4_indices is
+    # always a subset of quant_indices; without this subtraction the binary branch
+    # would claim every INT4 layer and the INT4 path would never run.
+    quant_indices = quant_indices - int4_indices
+
+    skipped = sorted(set(range(len(q_blocks))) - quant_indices - int4_indices)
     print(
-        f"Quantizing {len(quant_indices)}/{len(q_blocks)} layers. "
+        f"Quantizing {len(quant_indices) + len(int4_indices)}/{len(q_blocks)} layers: "
+        f"{len(quant_indices)} at {quant_config['bits']} bit (binary factorized), "
+        f"{len(int4_indices)} at 4 bit (group-wise INT4). "
+        f"INT4 layers: {sorted(int4_indices) if int4_indices else 'none'}. "
         f"Kept in full precision: {skipped if skipped else 'none'}"
     )
     # get kwargs
@@ -92,7 +111,11 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
                 target_outputs[j : j + 1] = batch_output.cpu().detach()
         # only compress layers selected for quantization; others stay full precision
         # (activations are still propagated below so downstream blocks see correct inputs)
-        if i in quant_indices:
+        if i in quant_indices or i in int4_indices:
+            # INT4 is checked first because it takes precedence; the two paths share
+            # all of the block-level setup below (importance vector, sublayer lookup,
+            # device placement) and differ only in the per-sublayer quantizer.
+            is_int4 = i in int4_indices
             # get qblock inputs
             tuning_inputs = compressed_inputs.clone().detach()
             # get all linear layers
@@ -118,7 +141,15 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
                 if name not in sublayers:
                     continue
                 # 1/3) tune non-factorized, full-precision weights to absorb quant error
-                if quant_config["tune_nonfact"]:
+                # On an INT4 block, skip this for the final sublayer: with no other
+                # full-precision linear left to share the load, tuning only widens
+                # this layer's own per-group dynamic range, and it is then quantized
+                # with nothing downstream to absorb the error it just made worse.
+                # Gated on is_int4 so the binary path's behaviour is unchanged.
+                fp_linears = sum(
+                    1 for m in q_block.modules() if isinstance(m, torch.nn.Linear)
+                )
+                if quant_config["tune_nonfact"] and not (is_int4 and fp_linears <= 1):
                     print(
                         f"\t(1/3) Block {i + 1}/{len(q_blocks)}, {name} | Tuning Non-Factorized Weights..."
                     )
@@ -131,15 +162,22 @@ def compress_block_recon(model, fp_model, dataloader, quant_config):
                         quant_config,
                     )
                     cleanup_memory()
-                # 2/3) ADMM to factorize/initialize low-rank binary matrices and scales
-                print(
-                    f"\t(2/3) Block {i + 1}/{len(q_blocks)}, {name} | Initialization via ADMM..."
-                )
-                curr_rank = admm_ranks.get(f"{i}.{name}")
-                nano_linear, final_factor_results = factorize_and_replace(
-                    q_block, name, curr_rank, quant_config
-                )
-                del final_factor_results
+                # 2/3) quantize: group-wise INT4, or ADMM to initialize low-rank
+                # binary matrices and scales
+                if is_int4:
+                    print(
+                        f"\t(2/3) Block {i + 1}/{len(q_blocks)}, {name} | Group-wise INT4 quantization..."
+                    )
+                    nano_linear = quantize_int4_and_replace(q_block, name, quant_config)
+                else:
+                    print(
+                        f"\t(2/3) Block {i + 1}/{len(q_blocks)}, {name} | Initialization via ADMM..."
+                    )
+                    curr_rank = admm_ranks.get(f"{i}.{name}")
+                    nano_linear, final_factor_results = factorize_and_replace(
+                        q_block, name, curr_rank, quant_config
+                    )
+                    del final_factor_results
                 cleanup_memory()
                 # 3/3) tune low-rank binary and scales
                 if quant_config["tune_fact"]:
@@ -285,10 +323,13 @@ def compress_model_recon(model, fp_model, dataloader, quant_config, dev="cuda"):
 
     params_to_tune = []
     for module in model.modules():
-        if isinstance(module, NanoQuantLinear):
+        if isinstance(module, (NanoQuantLinear, NanoQuantInt4Linear)):
             module.do_train = True
             for name, param in module.named_parameters():
-                if "scale" in name:
+                # INT4 layers expose "scales" and "qzeros"; the binary layers expose
+                # "scale_pre"/"scale_mid"/"scale_post". Both are the per-layer
+                # constants KD should be allowed to move.
+                if "scale" in name or "qzeros" in name:
                     param.requires_grad = True
                     params_to_tune.append(param)
 
@@ -357,7 +398,7 @@ def compress_model_recon(model, fp_model, dataloader, quant_config, dev="cuda"):
     cleanup_memory(verbose=True)
 
     for module in model.modules():
-        if isinstance(module, NanoQuantLinear):
+        if isinstance(module, (NanoQuantLinear, NanoQuantInt4Linear)):
             module.do_train = False
 
     model.eval()

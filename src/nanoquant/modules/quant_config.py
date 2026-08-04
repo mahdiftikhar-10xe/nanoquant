@@ -16,6 +16,11 @@ def NanoQuantConfig(
     device_map: str = "cpu",
     # layer selection: "all" | "middle_half" | "a:b" range | comma-separated indices
     quant_layers: str = "all",
+    # mixed precision: layers to send to group-wise INT4 instead of 1-bit binary.
+    # Same spec syntax as quant_layers, but "" means NONE rather than all.
+    int4_layers: str = "",
+    int4_group_size: int = 128,
+    int4_method: str = "rtn",
     # tune_nonfact
     tune_nonfact: bool = True,
     nonfact_lr: float = 1e-4,
@@ -55,6 +60,9 @@ def NanoQuantConfig(
         "seqlen": seqlen,
         "device_map": device_map,
         "quant_layers": quant_layers,
+        "int4_layers": int4_layers,
+        "int4_group_size": int4_group_size,
+        "int4_method": int4_method,
         # tune_nonfact
         "tune_nonfact": tune_nonfact,
         "nonfact_lr": nonfact_lr,

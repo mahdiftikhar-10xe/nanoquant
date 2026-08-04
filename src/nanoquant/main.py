@@ -26,7 +26,7 @@ from transformers import HfArgumentParser
 from .modules.hub import NanoQuantConfigDataclass, NanoQuantModel
 from .utils.eval_utils import evaluate_model
 from .utils.load_utils import load_tokenizer
-from .utils.utils import cleanup_memory
+from .utils.utils import cleanup_memory, compute_model_bits, format_model_bits
 
 
 @dataclass
@@ -69,6 +69,32 @@ class QuantArguments:
             "help": "Which decoder layers to quantize: 'all', 'middle_half' "
                     "(keep first/last quarter in full precision), an 'a:b' range, "
                     "or comma-separated indices (e.g. '4,5,6')."
+        },
+    )
+    int4_layers: str = field(
+        default="",
+        metadata={
+            "help": "Which decoder layers to quantize to group-wise INT4 (4.25 bpw) "
+                    "instead of 1-bit binary factorization. Same spec syntax as "
+                    "--quant_layers, except that empty means NONE rather than all. "
+                    "Takes precedence over --quant_layers. Note that 'a:b' is "
+                    "half-open, so a four-layer band is '16,17,18,19' or '16:20'."
+        },
+    )
+    int4_group_size: int = field(
+        default=128,
+        metadata={
+            "help": "INT4 group size along in_features. Must divide in_features "
+                    "exactly; falls back to per-channel if it does not."
+        },
+    )
+    int4_method: str = field(
+        default="rtn",
+        metadata={
+            "help": "INT4 quantization method. Only round-to-nearest is implemented; "
+                    "GPTQ would need a new activation-Hessian hook, and with the "
+                    "diagonal statistics this repo collects it reduces to RTN anyway.",
+            "choices": ["rtn"],
         },
     )
 
@@ -161,6 +187,9 @@ def main():
         calib_shrinkage=quant_args.calib_shrinkage,
         calib_strategy=quant_args.calib_strategy,
         quant_layers=quant_args.quant_layers,
+        int4_layers=quant_args.int4_layers,
+        int4_group_size=quant_args.int4_group_size,
+        int4_method=quant_args.int4_method,
         seqlen=model_args.seqlen,
         device_map=model_args.device_map,
         tune_nonfact=tune_args.tune_nonfact,
@@ -210,6 +239,13 @@ def main():
     model.eval()
     if not loaded_from_hub:
         model = model.cuda()
+
+    # Mixed precision makes model size non-obvious, so measure it rather than
+    # inferring it from --bits (which is a rank budget, not a bit width).
+    try:
+        logger.info(format_model_bits(compute_model_bits(model)))
+    except Exception as e:
+        logger.warning(f"Size accounting failed (non-fatal): {e}")
 
     tokenizer = load_tokenizer(model_args.model_id)
 

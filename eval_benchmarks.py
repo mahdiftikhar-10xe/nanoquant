@@ -41,6 +41,12 @@ def parse_args():
                    help="Unused on the checkpoint-load path (structure comes from the .pt); "
                         "accepted only for parity with the quantize scripts.")
     p.add_argument("--quant_modules", default="all", choices=["all", "attn", "mlp"])
+    p.add_argument("--int4_layers", default="",
+                   help="Unused on the checkpoint-load path: INT4 layers and their group "
+                        "size are recovered from the .pt (group_size = in_features // "
+                        "scales.shape[1]). Accepted only for parity with the quantize scripts.")
+    p.add_argument("--int4_group_size", type=int, default=128,
+                   help="Unused on the checkpoint-load path; see --int4_layers.")
     p.add_argument("--bits", type=float, default=1.0)
     p.add_argument("--seqlen", type=int, default=2048)
     p.add_argument("--calib_dataset", default="metamathqa",
@@ -156,6 +162,8 @@ def main():
         device_map="cpu",
         quant_layers=args.quant_layers,
         quant_modules=args.quant_modules,
+        int4_layers=args.int4_layers,
+        int4_group_size=args.int4_group_size,
         tune_model=True,
     )
 

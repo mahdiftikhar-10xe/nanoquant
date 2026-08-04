@@ -11,6 +11,7 @@ from ..optimi import AdamW
 from .admm_dbf import factorize_admm_dbf
 from .admm_nq import factorize_admm_nanoquant
 from ..modules.linear import NanoQuantLinear
+from ..modules.int4_linear import NanoQuantInt4Linear
 from ..utils.utils import cleanup_memory, find_layers, set_seed
 
 
@@ -154,6 +155,57 @@ def factorize_and_replace(layer, name, rank, quant_config):
     cleanup_memory()
 
     return new_module, final_factor_results
+
+
+@torch.no_grad()
+def quantize_int4_and_replace(layer, name, quant_config):
+    """
+    Quantizes and replaces a submodule with a group-wise INT4 version.
+
+    The INT4 counterpart of `factorize_and_replace`, with the same contract: look
+    the sublayer up by name, quantize it, swap the class in place, return the new
+    module. Unlike the ADMM path this needs no calibration statistics, so `i_norm`
+    / `o_norm` are only forwarded for the benefit of a future activation-aware
+    method.
+    """
+    set_seed(quant_config['seed'])
+    lx_orig = find_layers(layer)[name]
+
+    group_size = quant_config.get('int4_group_size', 128)
+    method = quant_config.get('int4_method', 'rtn')
+
+    # Unlike the ADMM path, RTN has no reason to force CUDA: quantize wherever the
+    # weight already is. In the real flow compress_block_recon has moved the block
+    # to the GPU, so this is the GPU; keeping it device-agnostic makes the function
+    # testable on CPU.
+    # bf16 -> fp32 always copies, so this survives _drop_weight() below.
+    W_ref = lx_orig.weight.data.detach().to(torch.float32)
+
+    quant_time = time.time()
+    new_module = lx_orig
+    new_module.__class__ = NanoQuantInt4Linear
+    new_module.__quant_convert_int4__(
+        group_size=group_size,
+        method=method,
+        do_train=quant_config['tune_fact'],
+    )
+    quant_time = time.time() - quant_time
+
+    # Same error shape as the ADMM path so the two are comparable in one log.
+    recon_error_raw = (new_module._dequant().float() - W_ref).square().sum().item()
+    original_norm_sq = W_ref.square().sum().item()
+    per_el_error = recon_error_raw / W_ref.numel()
+    if original_norm_sq > 0:
+        normalized_error = recon_error_raw / original_norm_sq
+        print(
+            f"\t\tINT4 weight recon error: raw={recon_error_raw:.4f}, norm={normalized_error:.4f}, "
+            f"per_el={per_el_error:.4e}, group_size={new_module.group_size}, quant time={quant_time:.2f}s"
+        )
+
+    del W_ref, lx_orig
+    cleanup_memory()
+
+    return new_module
 
 
 @torch.enable_grad()

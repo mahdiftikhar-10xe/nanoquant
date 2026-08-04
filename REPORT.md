@@ -2,15 +2,15 @@
 
 ## Summary
 
-Best configuration: 24/28 layers 1-bit, 4 layers kept fp, MetaMathQA calibration → GSM8K 0.472 (Exp 13). Above the 0.42 Bonsai target at ~86% of layers quantized.
+Best configuration: 24/28 layers 1-bit, 4 layers kept fp, MetaMathQA calibration → GSM8K 0.472 (Exp 13). Above the 0.42 Bonsai target at ~86% of layers quantized — **on GSM8K**; see the retention caveat below before treating that as general math capability.
 
 - Calibration domain is the largest lever. wikitext2 → MetaMathQA on the same quantized model: 0.272 → 0.680 (Exp 10).
 - Quantized-layer count controls the score; at least one fp anchor is required. All-layers 1-bit collapses to ~0 (Exp 13b, gemma; Exp 4 drift on Qwen3).
 - Layer position is not significant under in-domain calibration. The wikitext2 U-shape (trough 16–19) flattens under MetaMathQA (Exp 12); moving the anchor 16–19 → 12–15 changes nothing (Exp 18: 0.452 vs 0.472, within ±0.032 stderr).
 - Pre-transforming the base does not help: QuantX scaling (Exp 16, 0.372) and block-Hadamard rotation (Exp 17, 0.328) both score below the stock base (0.472) on an identical recipe.
-- The ship config generalizes past GSM8K. Minerva MATH (1750 problems, 4-shot): **0.1069 exact / 0.1291 math_verify**, with accuracy falling monotonically prealgebra 0.252 → intermediate_algebra 0.028 (Exp 15). No fp16 Minerva baseline yet, so this is not yet a retention figure.
+- **⚠️ GSM8K overstates the ship config by ~2×.** On Minerva MATH against a matched fp16 baseline, it retains only **33%** of dense (0.1291 vs 0.3903 math_verify, 1750 problems) where GSM8K implies 67% (0.472 vs 0.700). Damage concentrates on hard, long-chain subtasks — retention ~0.43 on prealgebra but ~0.19 on num_theory (Exp 15). Treat the GSM8K headline as calibration-domain-favourable, not as general math capability.
 
-Setup: Qwen/Qwen3-1.7B (28 layers), NanoQuant 1-bit (binary ±1 low-rank), GSM8K 250 / 5-shot, fp baseline 0.70. Updated 2026-07-29.
+Setup: Qwen/Qwen3-1.7B (28 layers), NanoQuant 1-bit (binary ±1 low-rank), GSM8K 250 / 5-shot, fp baseline 0.70. Minerva MATH 250/subtask / 4-shot, fp baseline 0.3903 math_verify. Updated 2026-07-29.
 
 ![Every 1-bit run, ranked by GSM8K strict](report_charts/09_master_gsm8k.png)
 
@@ -92,6 +92,24 @@ Three things to read off this:
 
 Middle-half quant reads PPL ~19 while ARC-challenge is at random chance (Exp 2). Do not judge a compression level on PPL alone; track task accuracy.
 
+### 6. GSM8K accuracy also overstates capability — by ~2× on harder math
+
+The same lesson as finding 5, one level up: a *task* score can flatter a config the way PPL does. The ship config retains 67% of dense on GSM8K but **33% on Minerva MATH** against a matched fp16 baseline (Exp 15, 1750 problems each side).
+
+![Minerva MATH per subtask, and retention vs subtask difficulty](report_charts/13_minerva.png)
+
+| Benchmark | fp16 | 1-bit (24/28) | retention |
+|---|---|---|---|
+| GSM8K (250, 5-shot, strict) | 0.700 | 0.472 | **0.674** |
+| Minerva MATH (1750, 4-shot, math_verify) | 0.3903 | 0.1291 | **0.331** |
+
+Two reasons GSM8K reads high, and both are structural rather than accidental:
+
+1. **It is the calibration domain.** MetaMathQA is GSM8K/MATH-style, so the reconstruction is optimized on exactly the distribution GSM8K tests. Finding 1 shows how large that lever is (0.272 → 0.680 from a calibration swap alone) — the flip side is that in-domain scores are the *most* flattered by it.
+2. **It is short-chain.** Retention degrades with reasoning depth: ~0.43 on prealgebra, ~0.19–0.26 on num_theory / precalc / intermediate_algebra. Quantization removes long-chain capability faster than it removes arithmetic.
+
+**Practical consequence:** every ranking elsewhere in this report is a GSM8K ranking, and the anchor-count/anchor-position conclusions were drawn from it. Those conclusions are still the best evidence available for *relative* comparison, but no GSM8K number here should be quoted as general math capability, and the ≥0.42 target is a GSM8K target only. Re-check the final config on Minerva before shipping.
+
 ---
 
 ## Failure mode
@@ -158,8 +176,8 @@ _Table and all charts regenerate from the raw JSONs: `python3 gen_charts.py` (ru
 | 13b | **gemma-3-1b**, all layers | metamathqa | GSM8K 0.048, PPL 306 — calib can't rescue zero anchor | ✅ |
 | 11 | bpw sweep (0.8 / 0.9) | — | script written, **not run** | ⬜ todo |
 | 14 | eval-only on Exp 13 .pt (HumanEval / MATH-500 / asdiv) | — | **inconclusive** — asdiv 0.0 (metric bug), math500 unregistered task | ⚠️ broken |
-| 15 | eval-only on Exp 13 .pt — **minerva_math**, 7×250 | — | **0.1069 exact / 0.1291 math_verify** — no fp baseline yet | ✅ |
-| 15-fp | same, fp16 baseline (`FP_ONLY=1`) — the retention denominator | — | **not run** | ⬜ todo |
+| 15 | eval-only on Exp 13 .pt — **minerva_math**, 7×250 | — | **0.1069 em / 0.1291 mv** — 33% of fp16, vs 67% on GSM8K | ✅ |
+| 15-fp | same, **fp16 baseline** (`FP_ONLY=1`) — retention denominator | — | **0.3091 em / 0.3903 mv** | ✅ |
 
 <details>
 <summary><b>Per-experiment detail</b></summary>
@@ -223,28 +241,33 @@ Eval-only runs against the Exp 13 and Exp 12 checkpoints. **Do not cite these nu
 
 Debug runs on the Exp 12 checkpoint show the harness itself is sound: `arc_challenge` returned **acc 0.344 / acc_norm 0.372** (250 samples) — real numbers, correctly extracted. So `eval_benchmarks.py`'s load-and-evaluate path works; only those two task wirings are broken. Logs: `logs/Qwen3-1.7B__{keep16_19,layers0_4}_metamathqa__1p0bit__extra_bench__*.log`.
 
-#### 15. Minerva MATH on the ship config — 0.107 exact / 0.129 math_verify ✅
+#### 15. Minerva MATH, ship config vs fp16 — **only 33% retention** ⚠️
 
-First working non-GSM8K generative benchmark. Ran the Exp 13 checkpoint (`keep16_19_metamathqa`, 24/28 layers 1-bit) on the `minerva_math` group — 7 subtasks × 250 samples = 1750 problems, harness-default 4-shot, sympy-checked.
+First non-GSM8K generative benchmark with a matched fp16 baseline. Both runs: `minerva_math` group, 7 subtasks × 250 = 1750 problems, harness-default 4-shot, sympy-checked, batch 8. Quantized side is the Exp 13 checkpoint (`keep16_19_metamathqa`, 24/28 layers 1-bit).
 
-| Subtask | exact_match | math_verify |
-|---|---|---|
-| prealgebra | 0.252 ± 0.028 | 0.284 ± 0.029 |
-| algebra | 0.200 ± 0.025 | 0.248 ± 0.027 |
-| counting_and_prob | 0.104 ± 0.019 | 0.116 ± 0.020 |
-| geometry | 0.076 ± 0.017 | 0.104 ± 0.019 |
-| num_theory | 0.056 ± 0.015 | 0.068 ± 0.016 |
-| precalc | 0.032 ± 0.011 | 0.044 ± 0.013 |
-| intermediate_algebra | 0.028 ± 0.010 | 0.040 ± 0.012 |
-| **aggregate (1750)** | **0.1069 ± 0.0071** | **0.1291 ± 0.0077** |
+| Subtask | fp16 em | 1-bit em | fp16 math_verify | 1-bit math_verify | retention (mv) |
+|---|---|---|---|---|---|
+| prealgebra | 0.544 | 0.252 | 0.660 | 0.284 | 0.430 |
+| algebra | 0.508 | 0.200 | 0.624 | 0.248 | 0.397 |
+| geometry | 0.256 | 0.076 | 0.324 | 0.104 | 0.321 |
+| counting_and_prob | 0.312 | 0.104 | 0.400 | 0.116 | 0.290 |
+| intermediate_algebra | 0.120 | 0.028 | 0.152 | 0.040 | 0.263 |
+| precalc | 0.136 | 0.032 | 0.216 | 0.044 | 0.204 |
+| num_theory | 0.288 | 0.056 | 0.356 | 0.068 | 0.191 |
+| **aggregate (1750)** | **0.3091 ± 0.0105** | **0.1069 ± 0.0071** | **0.3903 ± 0.0109** | **0.1291 ± 0.0077** | **0.331** |
 
-Two things to read here, and one not to:
+**This is the most important negative result in the study.** GSM8K said the ship config retains 67% of dense performance (0.472 / 0.700). Minerva MATH says it retains **33%** (0.1291 / 0.3903) — GSM8K overstates the config's robustness by roughly 2×. The gap is not noise: the aggregate is 1750 problems and the two intervals are ~15 stderr apart.
 
-- **The difficulty gradient survives quantization.** Scores fall monotonically from prealgebra (0.252) to intermediate_algebra (0.028) — a 9× spread that tracks the standard human difficulty ordering of MATH subtasks. A model reduced to pattern-matching would flatten toward uniform noise; this one still discriminates easy from hard, which is the qualitative signal that the fp anchor preserves real reasoning rather than surface form.
-- **`math_verify` > `exact_match` by ~2 points everywhere.** That gap is pure answer-formatting loss (equivalent-but-differently-written answers), not capability. Cite `math_verify` as the capability number and `exact_match` as the strict one.
-- **Do not read this as a retention figure.** There is no fp16 Minerva baseline yet, so "0.129 at 24/28 layers 1-bit" cannot be converted into "x% of dense performance". Qwen3-1.7B's dense MATH accuracy is low in absolute terms to begin with, so the ratio is the only meaningful framing and we don't have its denominator.
+Charted in `report_charts/13_minerva.png` (see finding 6): per-subtask fp16 vs 1-bit on the left, and retention against the subtask's own fp16 score on the right. The retention spread is not random — it tracks dense difficulty at **r = 0.82**, so "harder subtask ⇒ smaller surviving fraction" is a gradient across all seven, not a prealgebra-vs-num_theory anecdote.
 
-Path: `results/Qwen3-1.7B__keep16_19_metamathqa__1p0bit/extra_benchmarks_minerva_math_results.json`. Log: `logs/Qwen3-1.7B__keep16_19_metamathqa__1p0bit__minerva_math__20260729_111606.log`.
+Reading it:
+
+- **GSM8K is not a sufficient acceptance test for this quantizer.** It is grade-school single-to-few-step arithmetic, and it happens to be the calibration domain (MetaMathQA is GSM8K/MATH-style). Minerva MATH is competition multi-step math. The 67%→33% drop between them is the cost of everything GSM8K doesn't probe. Any future config decision made on GSM8K alone should be re-checked here before shipping.
+- **Damage concentrates on the hard subtasks.** Retention runs ~0.40–0.43 on prealgebra/algebra but ~0.19–0.26 on num_theory, precalc, and intermediate_algebra. Quantization is not a uniform accuracy tax; it disproportionately removes the long-chain reasoning the hard subtasks need. `num_theory` is the worst hit (0.191) despite fp16 handling it moderately well (0.356), so this tracks reasoning depth more than raw fp16 difficulty.
+- **The difficulty gradient is a property of the benchmark, not evidence of preserved reasoning.** fp16 also falls prealgebra 0.660 → intermediate_algebra 0.152. What quantization does is *steepen* it: the fp16 easy:hard spread is 4.3×, the 1-bit spread is 7.1×. (An earlier draft of this section read the gradient's survival as a positive signal — with the baseline in hand, that reading is wrong.)
+- **`math_verify` > `exact_match` by ~2 points on both sides**, so it's answer-formatting loss, not capability, and it does not distort the retention ratio (em retention 0.346 vs mv 0.331). Cite `math_verify` as capability, `exact_match` as strict.
+
+Paths: `results/Qwen3-1.7B__keep16_19_metamathqa__1p0bit/extra_benchmarks_minerva_math_results.json` (1-bit) and `results/Qwen3-1.7B__fp_baseline/fp_baseline_minerva_math_results.json` (fp16). Logs: `logs/Qwen3-1.7B__keep16_19_metamathqa__1p0bit__minerva_math__20260729_111606.log`, `logs/Qwen3-1.7B__fp_baseline__minerva_math__20260729_124437.log`.
 
 _Two harness fixes were needed to get here, both now in the repo:_ the image lacked lm-eval's `math` extra (`minerva_math` builds its prompt templates through sympy/math_verify at **task-load** time and hard-errors without them), and script 15 defaulted to the wrong checkpoint. `sympy` / `math_verify` / `antlr4-python3-runtime==4.11` are baked into the Dockerfile, with an install-if-missing preflight in script 15 so an un-rebuilt image still runs.
 
@@ -267,9 +290,9 @@ _Two harness fixes were needed to get here, both now in the repo:_ the image lac
 3. Qwen3 zero-anchor control: all 28 layers 1-bit on Qwen3-1.7B + MetaMathQA, to replace the gemma-3-1b stand-in for the collapse claim. Cheap, closes the one gap in the budget curve.
 4. Variable bit-width per layer (code change: `bits_per_layer` through `NanoQuantConfigDataclass` → `calculate_ranks` → `compress_block_recon`). Only if 1–3 leave a gap.
 
-**Also queued:** fp16 Minerva MATH baseline (`FP_ONLY=1 ./15_run_minerva_math_eval.sh`) — cheap, and it's the missing denominator that turns Exp 15's 0.129 into a retention percentage. Do this before quoting Minerva anywhere external.
+**Reprioritized by Exp 15:** the anchor-floor sweep (item 1) should be scored on **both** GSM8K and Minerva MATH. A config that clears GSM8K 0.42 at 1–3 fp layers may be near-useless on harder math, and GSM8K alone cannot see that. Script 15 now runs the fp baseline alongside the checkpoint, so the retention figure comes for free — the fp16 Minerva denominator (0.3903 mv) is already measured and does not need re-running.
 
-**Closed:** anchor position (Exp 18 — interchangeable) · QuantX pre-transform, both scaling and rotation (Exp 16/17 — both hurt; branch dropped) · Minerva MATH wiring (Exp 15 — works; sympy deps were the blocker).
+**Closed:** anchor position (Exp 18 — interchangeable) · QuantX pre-transform, both scaling and rotation (Exp 16/17 — both hurt; branch dropped) · Minerva MATH wiring + fp16 baseline (Exp 15 — both done; 33% retention).
 
 **Blocked:** `humaneval` / `math500` / `asdiv` (Exp 14) — task-name and metric bugs, unrelated to the Minerva path. Fix before reporting those three.
 
