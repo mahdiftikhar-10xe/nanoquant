@@ -409,6 +409,10 @@ ALL_RUNS = [
     ("Qwen3-1.7B__keep8_23_metamathqa__1p0bit", "1-bit ends, keep 8–23 fp (12L)", 12, False),
     ("Qwen3-1.7B__keep16_19_metamathqa__1p0bit", "1-bit 24/28, keep 16–19 fp", 24, False),
     ("Qwen3-1.7B__keep12_15_metamathqa__1p0bit", "1-bit 24/28, keep 12–15 fp", 24, False),
+    # 28/28 blocks quantized: 24 at 1-bit, the 16–19 anchor at INT4 instead of bf16.
+    # Counted as 24 one-bit layers so it sits alongside Exp 13/18 on the budget curve.
+    ("Qwen3-1.7B__int4_16_17_18_19_g128_metamathqa__1p0bit",
+     "1-bit 24/28, INT4 16–19 (no fp)", 24, False),
     ("qwen3-1.7b-scaled__keep16_19_metamathqa__1p0bit", "QuantX-scaled base, keep 16–19 fp", 24, True),
     ("qwen3-1.7b-rotated__keep16_19_metamathqa__1p0bit", "QuantX-rotated base, keep 16–19 fp", 24, True),
     ("Qwen3-1.7B__all__attn__1p0bit", "1-bit attention only, all 28L", 28, False),
@@ -447,6 +451,7 @@ HEADLINE = {
     "Qwen3-1.7B__keep8_23_metamathqa__1p0bit",
     "Qwen3-1.7B__keep16_19_metamathqa__1p0bit",
     "Qwen3-1.7B__keep12_15_metamathqa__1p0bit",
+    "Qwen3-1.7B__int4_16_17_18_19_g128_metamathqa__1p0bit",
     "qwen3-1.7b-scaled__keep16_19_metamathqa__1p0bit",
     "qwen3-1.7b-rotated__keep16_19_metamathqa__1p0bit",
     "Qwen3-1.7B__all__attn__1p0bit",
@@ -784,6 +789,130 @@ def chart_minerva():
     plt.close(fig)
 
 
+# ---------------------------------------------------------------- 15. INT4 anchor vs bf16 anchor (Exp 19)
+# Exp 13 spares blocks 16–19 at bf16; Exp 19 sends the same four blocks to
+# group-wise INT4 (g128, RTN) so nothing is left in full precision.
+#
+# The storage split is read straight from the Exp 19 log's "Weight size accounting"
+# table. Exp 13 predates that table, so its anchor cost is computed instead — it is
+# exact, not estimated: the same four blocks hold 201,326,592 weights, and bf16 is
+# 2 bytes each -> 384.0 MiB. The 24 one-bit blocks are byte-identical in scope
+# between the two runs, hence the shared 142.0 MiB segment.
+ANCHOR_BINARY_MIB = 142.0          # 24 blocks, 1,207,959,552 weights @ 0.986 bpw
+ANCHOR_BF16_MIB = 384.0            # 4 blocks, 201,326,592 weights @ 16 bpw
+ANCHOR_INT4_MIB = 102.0            # 4 blocks, 201,326,592 weights @ 4.25 bpw
+DECODER_WEIGHTS = 1_409_286_144    # all 7 linear layers x 28 blocks
+
+INT4_RUNS = [
+    ("bf16 anchor\n(Exp 13)", "Qwen3-1.7B__keep16_19_metamathqa__1p0bit",
+     "Qwen3-1.7B__keep16_19_metamathqa__1p0bit__2*.log", ANCHOR_BF16_MIB, BLUE, "o", "-"),
+    ("INT4 anchor\n(Exp 19)", "Qwen3-1.7B__int4_16_17_18_19_g128_metamathqa__1p0bit",
+     "Qwen3-1.7B__int4_16_17_18_19_g128_metamathqa__1p0bit__2*.log", ANCHOR_INT4_MIB,
+     GREEN, "s", "--"),
+]
+
+
+def _bpw(mib, weights=DECODER_WEIGHTS):
+    return mib * 1024 * 1024 * 8 / weights
+
+
+def chart_int4_anchor():
+    """Exp 19: the anchor does not have to be full precision.
+
+    Three things worth seeing together. The accuracy gap between a bf16 anchor and
+    an INT4 one is inside one stderr; the bit cost of the anchor is not — bf16 pays
+    73% of decoder bits for 14% of the weights; and the per-block PPL trace shows
+    where the two runs actually diverge (the INT4 blocks cost a little, the bf16
+    ones cost nothing, and everything after 20 inherits the difference).
+    """
+    from matplotlib.patches import Patch
+
+    data = []
+    for name, run, glb, anchor_mib, color, mk, ls in INT4_RUNS:
+        with open(RESULTS / run / "experiment_results.json") as f:
+            j = json.load(f)
+        data.append({
+            "name": name, "color": color, "mk": mk, "ls": ls,
+            "anchor_mib": anchor_mib,
+            "strict": gsm8k_strict(j),
+            "err": j["gsm8k"]["gsm8k"]["exact_match_stderr,strict-match"],
+            "ppl": block_ppl(glb),
+        })
+
+    fig, (axA, axB, axC) = plt.subplots(1, 3, figsize=(15.4, 4.9),
+                                        gridspec_kw={"width_ratios": [1, 1, 1.35]})
+    for ax in (axA, axB, axC):
+        ax.set_axisbelow(True)
+
+    # --- panel A: same accuracy ------------------------------------------------
+    names = [d["name"] for d in data]
+    bars = axA.bar(names, [d["strict"] for d in data], yerr=[d["err"] for d in data],
+                   capsize=6, width=0.5, color=[d["color"] for d in data],
+                   error_kw={"ecolor": MUTED, "lw": 1.2})
+    axA.axhline(0.42, color=ACCENT, ls="--", lw=1.3)
+    # Both bars clear 0.42, so this caption has to sit on top of a fill: a surface
+    # patch behind it keeps it legible instead of moving it somewhere misleading.
+    axA.text(0.5, 0.42, "Bonsai target 0.42", color=ACCENT, fontsize=9, ha="center",
+             va="center", bbox={"facecolor": "#ffffff", "edgecolor": "none", "pad": 2.0})
+    for b, d in zip(bars, data):
+        axA.text(b.get_x() + b.get_width() / 2, d["strict"] + d["err"] + 0.018,
+                 f"{d['strict']:.3f}", ha="center", fontsize=10, color=INK)
+    axA.set_ylim(0, 0.62)
+    axA.set_ylabel("GSM8K strict (250 / 5-shot)")
+    axA.set_title("A · Accuracy is unchanged\ngap 0.024 vs ±0.032 stderr on each",
+                  loc="left", weight="bold", fontsize=10)
+
+    # --- panel B: the anchor's bit cost ---------------------------------------
+    for i, d in enumerate(data):
+        total = ANCHOR_BINARY_MIB + d["anchor_mib"]
+        axB.bar(i, ANCHOR_BINARY_MIB, 0.5, color="#c9c9d2",
+                edgecolor="#ffffff", linewidth=1.6)
+        axB.bar(i, d["anchor_mib"], 0.5, bottom=ANCHOR_BINARY_MIB, color=d["color"],
+                edgecolor="#ffffff", linewidth=1.6)
+        axB.text(i, total + 14, f"{total:.0f} MiB\n{_bpw(total):.2f} bpw",
+                 ha="center", fontsize=9.5, color=INK)
+        axB.text(i, ANCHOR_BINARY_MIB + d["anchor_mib"] / 2,
+                 f"anchor\n{d['anchor_mib']:.0f} MiB\n({d['anchor_mib'] / total:.0%} of bits)",
+                 ha="center", va="center", fontsize=8.5, color="#ffffff", weight="bold")
+    axB.text(0.5, ANCHOR_BINARY_MIB / 2, "24 one-bit blocks · 142 MiB\n(identical in both runs)",
+             ha="center", va="center", fontsize=8.5, color=INK)
+    axB.set_xticks(range(len(data)))
+    axB.set_xticklabels(names)
+    axB.set_ylim(0, 640)
+    axB.set_ylabel("decoder weights, stored (MiB)")
+    axB.set_title("B · The bit cost is not\n4 bf16 blocks = 73% of decoder bits",
+                  loc="left", weight="bold", fontsize=10)
+    axB.legend(handles=[Patch(facecolor="#c9c9d2", label="1-bit blocks"),
+                        Patch(facecolor=BLUE, label="bf16 anchor"),
+                        Patch(facecolor=GREEN, label="INT4 anchor")],
+               loc="upper center", ncol=1, frameon=False, fontsize=8.5)
+
+    # --- panel C: per-block PPL, relative to each run's own block 0 ------------
+    for d in data:
+        if not d["ppl"]:
+            continue
+        ks = sorted(d["ppl"])
+        base = d["ppl"][ks[0]]
+        ys = [d["ppl"][k] / base for k in ks]
+        axC.plot(ks, ys, d["ls"], marker=d["mk"], color=d["color"], lw=2, ms=5,
+                 label=f"{d['name'].replace(chr(10), ' ')}  (×{ys[-1]:.1f} end-to-end)")
+        axC.text(ks[-1] + 0.4, ys[-1], f"×{ys[-1]:.1f}", color=d["color"],
+                 fontsize=9, va="center", weight="bold")
+    axC.axvspan(15.5, 19.5, color=MUTED, alpha=0.10)
+    axC.text(17.5, 1.15, "blocks 16–19\n(the anchor)", color=MUTED, fontsize=8.5, ha="center")
+    axC.set_xlabel("blocks quantized so far (block index)")
+    axC.set_ylabel("wikitext PPL ÷ this run's block-0 PPL")
+    axC.set_title("C · INT4 blocks cost a little, not a lot\n"
+                  "flat across 16–19 when spared; +4% total at INT4",
+                  loc="left", weight="bold", fontsize=10)
+    axC.set_xlim(-0.8, 31.0)
+    axC.legend(loc="upper left", frameon=False, fontsize=9)
+
+    fig.tight_layout()
+    fig.savefig(OUT / "14_int4_anchor.png")
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     chart_depth_drift()
     chart_lmhead()
@@ -800,6 +929,7 @@ if __name__ == "__main__":
     chart_base_transform()
     chart_anchor_position()
     chart_minerva()
+    chart_int4_anchor()
     print("charts written to", OUT)
     for p in sorted(OUT.glob("*.png")):
         print(" ", p.name)

@@ -1,321 +1,662 @@
-# NanoQuant 1-bit Study — Qwen3-1.7B
+# NanoQuant on Qwen3-1.7B — how much of a small model can go to 1 bit?
 
-## Summary
+_19 experiments, Jul 10 – Jul 30 2026. Consolidated 2026-08-04._
 
-Best configuration: 24/28 layers 1-bit, 4 layers kept fp, MetaMathQA calibration → GSM8K 0.472 (Exp 13). Above the 0.42 Bonsai target at ~86% of layers quantized — **on GSM8K**; see the retention caveat below before treating that as general math capability.
-
-- Calibration domain is the largest lever. wikitext2 → MetaMathQA on the same quantized model: 0.272 → 0.680 (Exp 10).
-- Quantized-layer count controls the score; at least one fp anchor is required. All-layers 1-bit collapses to ~0 (Exp 13b, gemma; Exp 4 drift on Qwen3).
-- Layer position is not significant under in-domain calibration. The wikitext2 U-shape (trough 16–19) flattens under MetaMathQA (Exp 12); moving the anchor 16–19 → 12–15 changes nothing (Exp 18: 0.452 vs 0.472, within ±0.032 stderr).
-- Pre-transforming the base does not help: QuantX scaling (Exp 16, 0.372) and block-Hadamard rotation (Exp 17, 0.328) both score below the stock base (0.472) on an identical recipe.
-- **⚠️ GSM8K overstates the ship config by ~2×.** On Minerva MATH against a matched fp16 baseline, it retains only **33%** of dense (0.1291 vs 0.3903 math_verify, 1750 problems) where GSM8K implies 67% (0.472 vs 0.700). Damage concentrates on hard, long-chain subtasks — retention ~0.43 on prealgebra but ~0.19 on num_theory (Exp 15). Treat the GSM8K headline as calibration-domain-favourable, not as general math capability.
-
-Setup: Qwen/Qwen3-1.7B (28 layers), NanoQuant 1-bit (binary ±1 low-rank), GSM8K 250 / 5-shot, fp baseline 0.70. Minerva MATH 250/subtask / 4-shot, fp baseline 0.3903 math_verify. Updated 2026-07-29.
-
-![Every 1-bit run, ranked by GSM8K strict](report_charts/09_master_gsm8k.png)
+- **Method.** NanoQuant replaces a linear layer's weight matrix with a product of binary (±1)
+  low-rank factors, then repairs the damage: ADMM solves for the factors against calibration
+  activations, followed by two tuning rounds (per-layer, then whole-model knowledge distillation
+  against the fp teacher).
+- **`--bits` is a rank budget, not a bit width.** At `bits=1.0` a quantized layer stores ~0.99
+  bits per weight once the ±1 factors are packed.
+- **The question.** On a 1.7B model, how many layers can be pushed to 1 bit before math ability
+  collapses, and where do the remaining bits have to go?
+- **The bar.** GSM8K ≥ 0.42, which is what Bonsai reports at comparable compression.
+- **Scope.** Everything below is Qwen/Qwen3-1.7B (28 decoder blocks, 7 linear layers each)
+  unless a row says otherwise.
 
 ---
 
-## Budget curve
+## Where things stand
 
-Under MetaMathQA calibration, GSM8K decreases monotonically with quantized-layer count. A small fp anchor holds the score above target to ~86% coverage; with no anchor it collapses.
+| Config                                         |     GSM8K strict | Decoder bpw |   Whole model | Reading                      |
+| ---------------------------------------------- | ---------------: | ----------: | ------------: | ---------------------------- |
+| fp16 baseline                                  |            0.700 |       16.00 |   3 281.7 MiB | reference                    |
+| 24/28 blocks 1-bit, 4 blocks **bf16** (Exp 13) | **0.472** ±0.032 |        3.13 |   1 119.7 MiB | best accuracy over target    |
+| 24/28 blocks 1-bit, 4 blocks **INT4** (Exp 19) | **0.448** ±0.032 |    **1.45** | **837.7 MiB** | best compression over target |
+| 28/28 blocks 1-bit, nothing spared             |             ~0 † |        0.99 |     759.4 MiB | collapse                     |
 
-| Layers 1-bit | fp anchor | Calib | GSM8K | Note |
-| -----------: | :-------- | :---- | ----: | :--- |
-| 0 / 28 | all fp | — | **0.70** | baseline |
-| 1 / 28 | 27 fp | wikitext2 | 0.660 | one layer is free |
-| 4 / 28 | keep 0–3 quantized | metamathqa | **0.720** | Exp 12 — at/above fp within noise |
-| 12 / 28 | keep 8–23 | metamathqa | **0.680** | Exp 10 — near-fp at ~43% of layers |
-| 24 / 28 | keep 16–19 | metamathqa | **0.472** | Exp 13 — best configuration |
-| 24 / 28 | keep 12–15 | metamathqa | **0.452** | Exp 18 — anchor position is interchangeable |
-| 28 / 28 | none | metamathqa | **0.048** | Exp 13b — collapse, but measured on **gemma-3-1b**, not Qwen3 |
+† Not measured end-task on Qwen3 — see the budget curve for exactly what evidence exists.
 
-The anchor is a binary condition (some fp layers vs none); the count sets the score. Position is not significant under in-domain calibration.
+Two results carry the study.
 
-**Caveat on the zero-anchor row:** the only all-layers-1-bit GSM8K number we have is gemma-3-1b (Exp 13b). No Qwen3-1.7B all-1-bit GSM8K run exists — the Qwen3 evidence for zero-anchor collapse is the generation-drift probe (Exp 4: 0/256 tokens match fp), which is qualitative. Treat "anchor is mandatory" as strongly indicated, not measured end-task on Qwen3.
+**1. The whole model can be quantized. No layer needs full precision, but four of them need
+more than one bit.**
 
-![Budget curve under MetaMathQA calibration](report_charts/10_budget_curve.png)
+- Exp 19 sends blocks 16–19 to group-wise INT4 (4.25 bpw) instead of sparing them at bf16, and
+  loses 0.024 GSM8K against ±0.032 stderr — nothing the benchmark can resolve.
+- That buys a 2.16× cut in decoder storage: 3.13 → 1.45 bpw, 526 → 244 MiB.
+- The requirement is a _bit-width floor on a few blocks_, not full precision anywhere.
+
+**2. Every benchmark outside the calibration domain says the checkpoint is worse than GSM8K
+claims, and one says it is destroyed.**
+
+| Benchmark (Exp 13 checkpoint)             |   fp16 |  1-bit | retention |
+| ----------------------------------------- | -----: | -----: | --------: |
+| GSM8K (250, 5-shot, strict)               |  0.700 |  0.472 | **0.674** |
+| Minerva MATH (1 750, 4-shot, math_verify) | 0.3903 | 0.1291 | **0.331** |
+| HumanEval (164, pass@1)                   |  0.378 |  0.000 | **0.000** |
+
+- GSM8K is short-chain _and_ it is the calibration domain, which makes it the most flattering
+  measurement available here.
+- Retention falls as the task moves away from that domain: 67% on grade-school math, 33% on
+  competition math, 0% on code.
+- Every ranking in this report is a GSM8K ranking. They are valid for _relative_ comparison
+  between configurations; none is a statement about general capability.
+
+![Every headline 1-bit run, ranked by GSM8K strict](report_charts/09_master_gsm8k.png)
+
+---
+
+## Setup, and how to read the numbers
+
+**Model and method**
+
+- Qwen3-1.7B, 28 blocks × 7 linear layers (q/k/v/o, gate/up/down).
+- 1.41 B decoder weights, plus 0.31 B in the tied embedding table, which is never quantized.
+- Quantization is per-block and sequential: block _i_ is compressed against activations from the
+  already-compressed blocks below it, and cumulative wikitext perplexity is printed after each
+  block.
+
+**Calibration**
+
+- 128 samples × 2048 tokens.
+- `--calib_dataset` ∈ {`wikitext2`, `c4`, `openwebmath`, `proofpile`, `gsm8k`, `metamathqa`,
+  `orca_math`, and for code `mbpp`, `magicoder`, `evol_codealpaca`, `python_code`}.
+- Comma-separated names mix sources in equal shares (`magicoder,metamathqa` = half code windows,
+  half math).
+- Nearly every run after Exp 9 uses `metamathqa`.
+
+**Benchmarks**
+
+- _GSM8K_ — 250 problems, 5-shot, lm-eval. fp16 baseline 0.700. Stderr at n=250 is ~±0.03, so
+  differences under ~0.06 are noise.
+- _Minerva MATH_ — 7 subtasks × 250 = 1 750 problems, 4-shot, sympy-checked. fp16 baseline
+  0.3903 (`math_verify`) / 0.3091 (`exact_match`).
+- _HumanEval_ — all 164 problems, pass@1 with real code execution (`HF_ALLOW_CODE_EVAL=1`,
+  `confirm_run_unsafe_code=True`). fp16 baseline 0.378.
+- _wikitext2 perplexity_ — printed per block during compression. Diagnostic only.
+
+**Rules that keep comparisons honest** — each exists because a run in this study violated it and
+produced a wrong conclusion:
+
+1. **Compare only within the same calibration set and the same quantized-layer count.** Both
+   dominate the score more than anything else being varied.
+2. **`strict` vs `flex`.** GSM8K's strict match requires the `#### N` form, so a gap between
+   strict and flexible-extract means the model still reaches the right number but has lost the
+   output format — format damage, not reasoning damage.
+3. **Never compare absolute perplexity across different base models or transforms.** Normalize
+   each run to its own block-0 perplexity and compare degradation factors; absolute PPL ranked
+   the QuantX bases exactly backwards (finding 4).
+4. **Per-block perplexity is not reproducible to better than ~15%.** Exp 13 and Exp 19 quantize
+   block 0 identically, same seed and calibration set, and report 19.70 vs 22.40. Read
+   trajectories and ratios, never individual values.
+5. **No single metric detects capability collapse.** Perplexity misses it (finding 5a) and so
+   does one task (finding 5b).
 
 ---
 
 ## Findings
 
-### 1. Calibration domain is the dominant lever
+### 1. Calibration domain is the largest single lever
 
-Same quant scope, same bits, same tuning — **only `--calib_dataset` changed** (wikitext2 → MetaMathQA):
-
-- Exp 9 → Exp 10: **0.272 → 0.680** at 12 layers 1-bit.
-- Fine sweep (Exp 12): every 4-layer window **≥ 0.556**; the wikitext2 trough at 16–19 goes **0.120 → 0.640 (+0.52)**.
-
-In-domain calibration lets ADMM/KD reconstruct quantized layers on task-relevant activations. **Caveat:** MetaMathQA derives from the GSM8K *train* split (disjoint from test, distribution-close), so part of the gain is task adaptation — fair for the max-compression goal, flag it against general baselines.
+- Changing only `--calib_dataset` from `wikitext2` to `metamathqa`, at identical scope, bit budget
+  and tuning, moved a 12-layer configuration from **0.272 to 0.680** (Exp 9 → 10).
+- In the 4-layer fine sweep the same swap lifted every window; the worst one, layers 16–19, went
+  from 0.120 to 0.640.
+- **Mechanism.** ADMM and both tuning stages minimize reconstruction error _on the activations
+  they are shown_. Calibrating on Wikipedia prose and then asking for arithmetic reconstructs the
+  wrong subspace. Nothing about the compressed representation changed here — only what it was
+  fitted to.
+- **Caveat, as important as the result.** MetaMathQA derives from the GSM8K _train_ split. It is
+  disjoint from the test set but distribution-close, so part of the 0.4 gain is task adaptation
+  rather than better compression. Fair for a max-compression goal on a known task; not fair to
+  quote against general baselines.
+- **The lever cuts both ways.** Fitting reconstruction to math activations is the likeliest reason
+  the same checkpoint scores 0.000 on HumanEval (finding 5b). Domain choice is not free — it
+  decides what survives.
 
 ![Calibration lever: wikitext2 vs MetaMathQA at the same quant scope](report_charts/06_calib_lever.png)
 
-### 2. Budget dominates position; a small fp anchor is mandatory
+### 2. The number of quantized layers sets the score; which ones barely matters
 
-- Quantizing the "cheap" ends together (12 layers) scored only **0.272** — worse than quantizing 7 layers (0.42). The cheap layers aren't cheap in bulk; total count dominates *which* layers (Exp 9).
-- All 28 layers 1-bit **collapses to 0.048** even with MetaMathQA (Exp 13b, **gemma-3-1b** — no Qwen3 equivalent run yet). With zero fp layers, per-layer error compounds through the whole residual stream with nothing to absorb it; on Qwen3 the drift probe (Exp 4) shows the same collapse qualitatively.
-- Keep just **4 fp layers** and 24/28 1-bit still scores **0.472** (Exp 13).
-- Move that anchor from 16–19 to 12–15 and the score is **0.452** (Exp 18) — a 0.020 gap against ±0.032 stderr. **Anchor position confirmed interchangeable.**
-
-**Rule:** leave *some* layers fp; then minimize the count of fp layers. Which 4 you keep is interchangeable under in-domain calib.
-
-![Anchor position is interchangeable](report_charts/12_anchor_position.png)
-
-### 3. The "fragile middle" was mostly a calibration artifact
-
-Under wikitext2 the fine sweep showed a sharp U-shape (trough 16–19 = 0.120). Under MetaMathQA it **flattens** — no window below 0.556. The mid-band fragility was reconstruction on off-distribution activations, not an intrinsic weak spot.
+- Every 4-layer window scores 0.556–0.720 — a spread of only 0.16 across the entire depth of the
+  model (Exp 12).
+- Quantizing 12 blocks at the "cheap" ends (0–7 and 24–27) scored _worse_ than quantizing 7 blocks
+  in a robust window: 0.272 vs 0.420 under wikitext2 (Exp 9). Cheap layers are not cheap in bulk.
+- Moving the four spared blocks from 16–19 to 12–15 changes the score by 0.020 against ±0.032
+  stderr — indistinguishable (Exp 18).
+- **The "fragile middle" was a calibration artifact.** Under wikitext2 the fine sweep showed a deep
+  U with its trough at 16–19 (0.120). That U flattens under MetaMathQA, and the trough moves with
+  window size — at 3-layer windows the worst band is 19–21, not 16–19 (Exp 7b). Both facts point
+  at reconstruction on off-distribution activations rather than an intrinsic weak spot.
+- **Where position still matters:** the bit-width floor of finding 3. Blocks 16–19 were chosen for
+  INT4 because of the old trough result, and no other choice has been tested in that role.
 
 ![Fine sweep per window: wikitext2 vs MetaMathQA](report_charts/08_fine_sweep_lines.png)
+![Anchor position is interchangeable](report_charts/12_anchor_position.png)
 
-### 4. Pre-transforming the base (QuantX scaling or rotation) hurts the 1-bit path
+### 3. The model needs a bit-width floor, not full precision — INT4 anchors work
 
-Same recipe as Exp 13 (24/28 1-bit, keep 16–19 fp, MetaMathQA calib); only the **input model** changed:
+The newest and most useful result.
 
-| Base | GSM8K strict | flex | strict/flex gap | end-to-end PPL blow-up |
-| ---- | -----------: | ---: | --------------: | ---------------------: |
-| stock fp Qwen3-1.7B (Exp 13) | **0.472** | 0.472 | 0.000 | ×8.2 |
-| QuantX **scaled** (Exp 16) | 0.372 | 0.444 | 0.072 | ×9.6 |
-| QuantX **rotated** (Exp 17) | 0.328 | 0.384 | 0.056 | ×14.3 |
+- Quantizing all 28 blocks to 1 bit destroys the model; sparing any four at bf16 recovers 0.472.
+- **bf16 is an absurdly expensive way to spare a block.** Four bf16 blocks are 14% of decoder
+  weights carrying **73% of decoder bits** — 16 bits next to 1 bit swamps the accounting. The
+  "1-bit model" was really a 3.13 bpw model, and almost three-quarters of that was the anchor.
+- **Exp 19 sends those same four blocks to group-wise INT4** (RTN, group size 128, 4.25 bpw),
+  leaving nothing in full precision: **0.448 vs 0.472**, a 0.024 gap against ±0.032 stderr on each
+  side, at less than half the decoder storage.
 
-Three things to read off this:
+|                                |   Exp 13 (bf16 anchor) |     Exp 19 (INT4 anchor) |
+| ------------------------------ | ---------------------: | -----------------------: |
+| GSM8K strict                   |           0.472 ±0.032 |             0.448 ±0.032 |
+| 24 one-bit blocks, stored      |              142.0 MiB |                142.0 MiB |
+| 4 anchor blocks, stored        |              384.0 MiB |                102.0 MiB |
+| anchor share of decoder bits   |                  73.0% |                    41.8% |
+| decoder                        |   526.0 MiB · 3.13 bpw | **244.0 MiB · 1.45 bpw** |
+| whole model (incl. embeddings) | 1 119.7 MiB · 5.46 bpw | **837.7 MiB · 4.08 bpw** |
+| end-to-end PPL degradation     |                   ×8.2 |                     ×8.4 |
 
-1. **Both transforms lose ground, rotation more than scaling.** Neither clears 0.42 on strict; scaled clears it on flex only (0.444). On flex, scaled is within noise of stock (0.444 vs 0.472, diff 0.028 vs ±0.045 on the difference) while rotated is ~2σ down.
-2. **Answer *formatting* degrades faster than reasoning.** Stock has strict == flex exactly; both transformed bases open a gap, meaning the model still reaches the right number but stops emitting it in GSM8K's strict `#### N` form. A pipeline scoring on flexible extraction would under-report this damage.
-3. **The scaled model's low absolute PPL is a trap.** Its final wikitext PPL is 112.8 vs stock's 162.0 — *better* looking. But it also *starts* lower (11.8 vs 19.7), because scaling changes the weight space before any quantization. Normalize each run to its own block-0 PPL and the ordering flips to match GSM8K exactly: stock ×8.2 < scaled ×9.6 < rotated ×14.3. **Compare relative degradation, never absolute PPL, across different base transforms.**
+- **The per-block PPL trace shows how little the INT4 anchor costs.** Exp 13's curve is exactly
+  flat across blocks 16–19 because those blocks are untouched; Exp 19's rises ~1% per INT4 block,
+  ~4% over all four. From block 20 on, the two curves run parallel with that small offset, ending
+  at ×8.4 vs ×8.2.
+- **Why an INT4 block can stand in for a bf16 one.** The anchor's job is to keep the residual
+  stream on-distribution so error from the 1-bit blocks does not compound into directions the
+  lm_head cannot read. INT4 at 128-wide groups has ~0.011 normalized weight error per layer, small
+  enough that the block still behaves like the original. A 1-bit block does not, however much
+  reconstruction is applied.
+- **Untested:** whether fewer than four anchor blocks suffice, and whether 2- or 3-bit anchors
+  work. The floor is somewhere between 1 and 4 bits and nothing here pins it down. Both are cheap
+  runs and both are in Next.
+- **Correctness of the INT4 path is tested, not inferred from the score.** Two CPU-only scripts:
+  `verify_int4.py` (pack/unpack round-trip, group-size derivation, layer resolution, two
+  regression tests for known landmines) and `verify_int4_roundtrip.py` (mixed-precision checkpoint
+  save/load on a synthetic model — the one check that catches missing-key silence, nibble-order
+  mismatch and group-size mis-derivation together).
+
+![INT4 anchor vs bf16 anchor: accuracy, bit cost, and per-block PPL](report_charts/14_int4_anchor.png)
+
+### 4. Pre-transforming the base with QuantX makes things worse
+
+QuantX applies scaling or Hadamard rotation before quantization, which helps uniform quantizers by
+flattening outliers. It does not help this one. Same recipe as Exp 13 in every respect; only the
+input model changed:
+
+| Base                         | GSM8K strict |  flex | strict/flex gap | PPL degradation |
+| ---------------------------- | -----------: | ----: | --------------: | --------------: |
+| stock fp Qwen3-1.7B (Exp 13) |    **0.472** | 0.472 |           0.000 |            ×8.2 |
+| QuantX **scaled** (Exp 16)   |        0.372 | 0.444 |           0.072 |            ×9.6 |
+| QuantX **rotated** (Exp 17)  |        0.328 | 0.384 |           0.056 |           ×14.3 |
+
+- **Both transforms lose ground, rotation more than scaling.** Neither clears 0.42 on strict. On
+  flexible extraction, scaled is within noise of stock (0.444 vs 0.472 against ±0.045 on the
+  difference) while rotated is about 2σ down.
+- **Output format degrades before reasoning does.** Stock has strict exactly equal to flex; both
+  transformed bases open a gap, meaning the model still computes the right answer but stops
+  emitting it in the `#### N` form. A pipeline scoring only flexible extraction would under-report
+  this damage.
+- **The scaled model's low absolute perplexity is a trap.** Its final wikitext PPL is 112.8 against
+  stock's 162.0 — apparently better. But it also _starts_ lower (11.8 vs 19.7), because scaling
+  changes the weight space before any quantization. Normalize to each run's own block-0 value and
+  the order flips to match GSM8K exactly: ×8.2 stock < ×9.6 scaled < ×14.3 rotated.
+- **Conclusion.** QuantX's front-end and NanoQuant's reconstruction are not complementary — the
+  transform spends the headroom ADMM and KD would otherwise use. Branch closed.
 
 ![Base transform comparison: GSM8K and relative PPL degradation](report_charts/11_base_transform.png)
 
-**Conclusion:** QuantX's scaling/rotation front-end is not complementary to NanoQuant's ADMM+KD reconstruction — it consumes the headroom the reconstruction would otherwise use. Rotation is the worse of the two. **Don't pursue this branch** unless the goal changes to a rotation-aware quantizer.
+### 5a. Perplexity does not see collapse
 
-### 5. Perplexity vs task accuracy
+- Exp 2 quantized the middle half and read wikitext PPL 19.22 — a number that looks like mild
+  damage. ARC-challenge on the same checkpoint was at random chance.
+- **Why.** Perplexity averages next-token predictions dominated by easy tokens; multi-step
+  reasoning is a thin tail it barely weighs.
+- **Use it for one thing only:** tracking _relative_ damage across blocks within a single run.
 
-Middle-half quant reads PPL ~19 while ARC-challenge is at random chance (Exp 2). Do not judge a compression level on PPL alone; track task accuracy.
+### 5b. GSM8K does not see it either — retention is 67% / 33% / 0% depending on the benchmark
 
-### 6. GSM8K accuracy also overstates capability — by ~2× on harder math
+- The same lesson one level up: a _task_ score can flatter a configuration the way perplexity does.
+  All three rows are the same Exp 13 checkpoint against matched fp16 baselines.
 
-The same lesson as finding 5, one level up: a *task* score can flatter a config the way PPL does. The ship config retains 67% of dense on GSM8K but **33% on Minerva MATH** against a matched fp16 baseline (Exp 15, 1750 problems each side).
+| Benchmark                                 |   fp16 | 1-bit (24/28) | retention |
+| ----------------------------------------- | -----: | ------------: | --------: |
+| GSM8K (250, 5-shot, strict)               |  0.700 |         0.472 | **0.674** |
+| Minerva MATH (1 750, 4-shot, math_verify) | 0.3903 |        0.1291 | **0.331** |
+| HumanEval (164, pass@1)                   |  0.378 |         0.000 | **0.000** |
+
+- **The Minerva gap is not sampling noise** — 1 750 problems, and the two intervals are roughly 15
+  stderr apart.
+- **HumanEval is a total loss, and it is a real measurement rather than a harness fault.** The same
+  code path scores fp16 at 0.378 with execution enabled, so a wiring bug would have zeroed both
+  sides. See the HumanEval push in Next for what to do about it.
+- **Two structural reasons GSM8K reads high:**
+  - _It is the calibration domain._ MetaMathQA is GSM8K-style, so reconstruction is optimized on
+    the exact distribution GSM8K tests. Finding 1 shows how big that lever is; the flip side is
+    that in-domain scores are the ones it flatters most.
+  - _It is short-chain._ Retention degrades with reasoning depth: ~0.43 on prealgebra, ~0.19–0.26
+    on number theory, precalculus and intermediate algebra.
+- **The difficulty gradient is systematic, not anecdotal.** Retention across the seven Minerva
+  subtasks tracks the dense model's own score on each at r = 0.82.
+- **Quantization steepens an existing slope rather than creating one.** fp16 itself falls from
+  0.660 on prealgebra to 0.152 on intermediate algebra; the easy:hard spread is 4.3× dense and
+  7.1× at 1 bit.
+- **Practical consequence.** The 0.42 bar is a GSM8K bar only, any configuration decision made on
+  GSM8K should be re-checked on Minerva before shipping, and nothing here should be presented as a
+  general-purpose compressed model. Both fp16 denominators are measured already, so each re-check
+  costs one eval run.
 
 ![Minerva MATH per subtask, and retention vs subtask difficulty](report_charts/13_minerva.png)
 
-| Benchmark | fp16 | 1-bit (24/28) | retention |
-|---|---|---|---|
-| GSM8K (250, 5-shot, strict) | 0.700 | 0.472 | **0.674** |
-| Minerva MATH (1750, 4-shot, math_verify) | 0.3903 | 0.1291 | **0.331** |
+---
 
-Two reasons GSM8K reads high, and both are structural rather than accidental:
+## Budget curve
 
-1. **It is the calibration domain.** MetaMathQA is GSM8K/MATH-style, so the reconstruction is optimized on exactly the distribution GSM8K tests. Finding 1 shows how large that lever is (0.272 → 0.680 from a calibration swap alone) — the flip side is that in-domain scores are the *most* flattered by it.
-2. **It is short-chain.** Retention degrades with reasoning depth: ~0.43 on prealgebra, ~0.19–0.26 on num_theory / precalc / intermediate_algebra. Quantization removes long-chain capability faster than it removes arithmetic.
+- Under MetaMathQA calibration, GSM8K falls smoothly with the number of 1-bit blocks.
+- Four blocks held above 1 bit keep the score over target at 86% of blocks binarized.
+- With nothing held above 1 bit, the model dies.
 
-**Practical consequence:** every ranking elsewhere in this report is a GSM8K ranking, and the anchor-count/anchor-position conclusions were drawn from it. Those conclusions are still the best evidence available for *relative* comparison, but no GSM8K number here should be quoted as general math capability, and the ≥0.42 target is a GSM8K target only. Re-check the final config on Minerva before shipping.
+| Blocks 1-bit | Rest           |     GSM8K | Source                                                                             |
+| -----------: | :------------- | --------: | :--------------------------------------------------------------------------------- |
+|       0 / 28 | all fp         | **0.700** | baseline                                                                           |
+|       1 / 28 | 27 fp          |     0.660 | Exp 1 — one layer is essentially free (**wikitext2**, the only non-metamathqa row) |
+|       4 / 28 | 24 fp          | **0.720** | Exp 12, blocks 0–3 — at or above fp within noise                                   |
+|      12 / 28 | 16 fp          | **0.680** | Exp 10 — near-fp at 43% coverage                                                   |
+|      24 / 28 | 4 bf16         | **0.472** | Exp 13 — best accuracy                                                             |
+|      24 / 28 | 4 bf16 (moved) | **0.452** | Exp 18 — position interchangeable                                                  |
+|      24 / 28 | 4 **INT4**     | **0.448** | Exp 19 — best compression                                                          |
+|      28 / 28 | nothing        |     0.048 | Exp 13b — collapse, but measured on **gemma-3-1b**                                 |
+
+**The zero-anchor row is the weakest evidence in this report.**
+
+- The only all-1-bit GSM8K number is gemma-3-1b (Exp 13b: 0.048, PPL 306).
+- No Qwen3-1.7B all-1-bit GSM8K run exists; the Qwen3 evidence is the generation-drift probe
+  (Exp 4), which is qualitative.
+- So "a bit-width floor is mandatory" is strongly indicated across two models and two calibration
+  sets, but not measured end-task on Qwen3. Closing that gap is one cheap run and it is in Next.
+
+![Budget curve under MetaMathQA calibration](report_charts/10_budget_curve.png)
 
 ---
 
-## Failure mode
+## What collapse looks like without a floor
 
-All-layers quantization produces degenerate output rather than degraded output: lm_head receives near-random directions, greedy decode loops on newlines, 0/256 tokens match the float model (Exp 4). Divergence concentrates in a deep band (layers ~15–21) and the final layer and does not recover across generation.
-
-An fp anchor keeps the residual stream on-distribution so compounded error stays bounded.
+- All-blocks quantization produces a degenerate model, not a degraded one: the lm_head receives
+  near-random directions and greedy decoding loops on newlines.
+- **0 of 256 generated tokens match the float model** (Exp 4).
+- Divergence concentrates in a deep band around blocks 15–21 and in the final block, and never
+  recovers within a generation.
+- Calibration cannot rescue it: MetaMathQA lifted gemma's all-1-bit score from 0.000 to 0.048,
+  which is the difference between dead and dead.
+- **Mechanism — compounding.** Each 1-bit block leaves residual error in the stream. With every
+  block quantized there is nothing left that maps its input to a faithful output, so error
+  accumulates monotonically instead of being absorbed. A block with enough bits to behave like the
+  original — bf16 or INT4 — resets that accumulation.
 
 ![Cosine similarity: layer depth × generation token](report_charts/01_similarity_heatmap.png)
-![GSM8K across configs](report_charts/02_gsm8k.png)
+![GSM8K across early configs](report_charts/02_gsm8k.png)
 
 ---
 
-## Full experiment log
+## What a "1-bit model" actually costs on disk and in RAM
+
+Bits-per-weight claims are easy to mis-state, so two distinctions stay separate here. Numbers come
+from the accounting table printed at the end of each run (`compute_model_bits`); Exp 13 predates
+that table, so its anchor cost is computed — 201 326 592 weights × 2 bytes = 384.0 MiB exactly,
+not an estimate.
+
+**Decoder vs whole model**
+
+- The tied embedding table is 311 M weights, never quantized, 593.7 MiB at bf16.
+- At 1.45 bpw in the decoder, embeddings are **71% of the checkpoint**.
+- Whole-model bpw for the best configuration is therefore 4.08, not 1.45.
+- Further decoder compression now buys very little; the next real win is embedding quantization,
+  which this study has not touched.
+
+|                         |            fp16 |   Exp 13 (bf16 anchor) | Exp 19 (INT4 anchor) |
+| ----------------------- | --------------: | ---------------------: | -------------------: |
+| decoder, stored         |     2 688.0 MiB |       526.0 MiB (5.1×) |    244.0 MiB (11.0×) |
+| embeddings + norms      |       593.7 MiB |              593.7 MiB |            593.7 MiB |
+| **whole model, stored** | **3 281.7 MiB** | **1 119.7 MiB (2.9×)** | **837.7 MiB (3.9×)** |
+
+**Stored vs runtime**
+
+- The binary factors are unpacked to bf16 ±1 at load time, so the 1-bit path's compression is
+  currently **file-only**: those 24 blocks occupy 142 MiB on disk and 2 245.8 MiB resident
+  (~15.6 bpw).
+- Whole-model resident memory is 2 941.5 MiB for Exp 19 against fp16's 3 281.7 MiB — a 1.12×
+  saving, not 3.9×.
+- Realizing the storage win at inference needs a packed kernel, which does not exist in this repo.
+- **INT4 is the exception:** `qweight` stays packed in RAM, so its 4.25 bpw is real at runtime.
+  That is a second reason to prefer INT4 anchors over bf16 ones.
+
+---
+
+## Complete run log
 
 ### A. Every GSM8K-scored run, ranked
 
-All 32 runs that produced a GSM8K number, sorted by strict-match. **Bold** = clears the 0.42 Bonsai target. `flex` = flexible-extract; a gap between the two means answer-format damage rather than reasoning damage. Compare rows only within the same calib set *and* the same 1-bit layer count — both dominate the score.
+All 33 runs that produced a GSM8K number, sorted by strict match. **Bold** clears the 0.42 target.
+Compare rows only within the same calibration set _and_ the same quantized-layer count.
 
-| Exp | Scope | Base | 1-bit layers | Calib | GSM8K strict | flex | ±stderr |
-| --- | ----- | ---- | -----------: | ----- | -----------: | ---: | ------: |
-| 12 | 1-bit 0–3 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.720** | 0.720 | ±0.028 |
-| 8 | 1-bit 24–27 (4L) | stock fp | 4/28 (14%) | wikitext2 | **0.684** | 0.692 | ±0.029 |
-| 10 | 1-bit ends, keep 8–23 fp | stock fp | 12/28 (43%) | metamathqa | **0.680** | 0.688 | ±0.030 |
-| 12 | 1-bit 4–7 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.676** | 0.676 | ±0.030 |
-| 12 | 1-bit 24–27 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.668** | 0.664 | ±0.030 |
-| 1 | 1-bit layer 0 only | stock fp | 1/28 (4%) | wikitext2 | **0.660** | 0.652 | ±0.030 |
-| 8 | 1-bit 0–3 (4L) | stock fp | 4/28 (14%) | wikitext2 | **0.644** | 0.644 | ±0.030 |
-| 12 | 1-bit 16–19 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.640** | 0.640 | ±0.030 |
-| 12 | 1-bit 8–11 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.632** | 0.632 | ±0.031 |
-| 12 | 1-bit 20–23 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.620** | 0.620 | ±0.031 |
-| 5 | 1-bit layers 0–1 | stock fp | 2/28 (7%) | wikitext2 | **0.612** | 0.612 | ±0.031 |
-| 12 | 1-bit 12–15 (4L) | stock fp | 4/28 (14%) | metamathqa | **0.556** | 0.560 | ±0.031 |
-| 7b | 1-bit 7–9 (3L) | stock fp | 3/28 (11%) | wikitext2 | **0.556** | 0.556 | ±0.031 |
-| 8 | 1-bit 4–7 (4L) | stock fp | 4/28 (14%) | wikitext2 | **0.528** | 0.528 | ±0.032 |
-| **13** | **1-bit 24/28, keep 16–19 fp** | stock fp | **24/28 (86%)** | metamathqa | **0.472** | 0.472 | ±0.032 |
-| 7 | 1-bit 21–27 (7L) | stock fp | 7/28 (25%) | wikitext2 | **0.452** | 0.444 | ±0.032 |
-| **18** | **1-bit 24/28, keep 12–15 fp** | stock fp | **24/28 (86%)** | metamathqa | **0.452** | 0.452 | ±0.032 |
-| 7b | 1-bit 10–12 (3L) | stock fp | 3/28 (11%) | wikitext2 | **0.428** | 0.428 | ±0.031 |
-| 7 | 1-bit 0–6 (7L) | stock fp | 7/28 (25%) | wikitext2 | **0.420** | 0.420 | ±0.031 |
-| 8 | 1-bit 8–11 (4L) | stock fp | 4/28 (14%) | wikitext2 | 0.392 | 0.392 | ±0.031 |
-| 7b | 1-bit 13–15 (3L) | stock fp | 3/28 (11%) | wikitext2 | 0.372 | 0.372 | ±0.031 |
-| 16 | 1-bit 24/28, keep 16–19 fp | **QuantX-scaled** | 24/28 (86%) | metamathqa | 0.372 | 0.444 | ±0.031 |
-| 17 | 1-bit 24/28, keep 16–19 fp | **QuantX-rotated** | 24/28 (86%) | metamathqa | 0.328 | 0.384 | ±0.030 |
-| 7b | 1-bit 16–18 (3L) | stock fp | 3/28 (11%) | wikitext2 | 0.320 | 0.308 | ±0.030 |
-| 9 | 1-bit ends, keep 8–23 fp | stock fp | 12/28 (43%) | wikitext2 | 0.272 | 0.280 | ±0.028 |
-| 8 | 1-bit 12–15 (4L) | stock fp | 4/28 (14%) | wikitext2 | 0.268 | 0.272 | ±0.028 |
-| 7b | 1-bit 19–21 (3L) | stock fp | 3/28 (11%) | wikitext2 | 0.212 | 0.200 | ±0.026 |
-| 8 | 1-bit 20–23 (4L) | stock fp | 4/28 (14%) | wikitext2 | 0.208 | 0.208 | ±0.026 |
-| 7 | 1-bit 7–13 (7L) | stock fp | 7/28 (25%) | wikitext2 | 0.164 | 0.164 | ±0.023 |
-| 8 | 1-bit 16–19 (4L) | stock fp | 4/28 (14%) | wikitext2 | 0.120 | 0.276 | ±0.021 |
-| 6 | 1-bit attention only, all 28L | stock fp | 28/28 (100%) | wikitext2 | 0.088 | 0.112 | ±0.018 |
-| 7 | 1-bit 14–20 (7L) | stock fp | 7/28 (25%) | wikitext2 | 0.024 | 0.036 | ±0.010 |
+| Exp    | Scope                                        | Base               |       1-bit blocks | Calib      |    strict |  flex | ±stderr |
+| ------ | -------------------------------------------- | ------------------ | -----------------: | ---------- | --------: | ----: | ------: |
+| 12     | 1-bit 0–3 (4L)                               | stock fp           |         4/28 (14%) | metamathqa | **0.720** | 0.720 |  ±0.028 |
+| 8      | 1-bit 24–27 (4L)                             | stock fp           |         4/28 (14%) | wikitext2  | **0.684** | 0.692 |  ±0.029 |
+| 10     | 1-bit ends, keep 8–23 fp                     | stock fp           |        12/28 (43%) | metamathqa | **0.680** | 0.688 |  ±0.030 |
+| 12     | 1-bit 4–7 (4L)                               | stock fp           |         4/28 (14%) | metamathqa | **0.676** | 0.676 |  ±0.030 |
+| 12     | 1-bit 24–27 (4L)                             | stock fp           |         4/28 (14%) | metamathqa | **0.668** | 0.664 |  ±0.030 |
+| 1      | 1-bit block 0 only                           | stock fp           |          1/28 (4%) | wikitext2  | **0.660** | 0.652 |  ±0.030 |
+| 8      | 1-bit 0–3 (4L)                               | stock fp           |         4/28 (14%) | wikitext2  | **0.644** | 0.644 |  ±0.030 |
+| 12     | 1-bit 16–19 (4L)                             | stock fp           |         4/28 (14%) | metamathqa | **0.640** | 0.640 |  ±0.030 |
+| 12     | 1-bit 8–11 (4L)                              | stock fp           |         4/28 (14%) | metamathqa | **0.632** | 0.632 |  ±0.031 |
+| 12     | 1-bit 20–23 (4L)                             | stock fp           |         4/28 (14%) | metamathqa | **0.620** | 0.620 |  ±0.031 |
+| 5      | 1-bit 0–1 (2L)                               | stock fp           |          2/28 (7%) | wikitext2  | **0.612** | 0.612 |  ±0.031 |
+| 12     | 1-bit 12–15 (4L)                             | stock fp           |         4/28 (14%) | metamathqa | **0.556** | 0.560 |  ±0.031 |
+| 7b     | 1-bit 7–9 (3L)                               | stock fp           |         3/28 (11%) | wikitext2  | **0.556** | 0.556 |  ±0.031 |
+| 8      | 1-bit 4–7 (4L)                               | stock fp           |         4/28 (14%) | wikitext2  | **0.528** | 0.528 |  ±0.032 |
+| **13** | **1-bit 24/28, keep 16–19 bf16**             | stock fp           |    **24/28 (86%)** | metamathqa | **0.472** | 0.472 |  ±0.032 |
+| 7      | 1-bit 21–27 (7L)                             | stock fp           |         7/28 (25%) | wikitext2  | **0.452** | 0.444 |  ±0.032 |
+| 18     | 1-bit 24/28, keep 12–15 bf16                 | stock fp           |        24/28 (86%) | metamathqa | **0.452** | 0.452 |  ±0.032 |
+| **19** | **1-bit 24/28, INT4 16–19 (nothing spared)** | stock fp           | **24/28 + 4 INT4** | metamathqa | **0.448** | 0.448 |  ±0.032 |
+| 7b     | 1-bit 10–12 (3L)                             | stock fp           |         3/28 (11%) | wikitext2  | **0.428** | 0.428 |  ±0.031 |
+| 7      | 1-bit 0–6 (7L)                               | stock fp           |         7/28 (25%) | wikitext2  | **0.420** | 0.420 |  ±0.031 |
+| 8      | 1-bit 8–11 (4L)                              | stock fp           |         4/28 (14%) | wikitext2  |     0.392 | 0.392 |  ±0.031 |
+| 7b     | 1-bit 13–15 (3L)                             | stock fp           |         3/28 (11%) | wikitext2  |     0.372 | 0.372 |  ±0.031 |
+| 16     | 1-bit 24/28, keep 16–19 bf16                 | **QuantX-scaled**  |        24/28 (86%) | metamathqa |     0.372 | 0.444 |  ±0.031 |
+| 17     | 1-bit 24/28, keep 16–19 bf16                 | **QuantX-rotated** |        24/28 (86%) | metamathqa |     0.328 | 0.384 |  ±0.030 |
+| 7b     | 1-bit 16–18 (3L)                             | stock fp           |         3/28 (11%) | wikitext2  |     0.320 | 0.308 |  ±0.030 |
+| 9      | 1-bit ends, keep 8–23 fp                     | stock fp           |        12/28 (43%) | wikitext2  |     0.272 | 0.280 |  ±0.028 |
+| 8      | 1-bit 12–15 (4L)                             | stock fp           |         4/28 (14%) | wikitext2  |     0.268 | 0.272 |  ±0.028 |
+| 7b     | 1-bit 19–21 (3L)                             | stock fp           |         3/28 (11%) | wikitext2  |     0.212 | 0.200 |  ±0.026 |
+| 8      | 1-bit 20–23 (4L)                             | stock fp           |         4/28 (14%) | wikitext2  |     0.208 | 0.208 |  ±0.026 |
+| 7      | 1-bit 7–13 (7L)                              | stock fp           |         7/28 (25%) | wikitext2  |     0.164 | 0.164 |  ±0.023 |
+| 8      | 1-bit 16–19 (4L)                             | stock fp           |         4/28 (14%) | wikitext2  |     0.120 | 0.276 |  ±0.021 |
+| 6      | 1-bit attention only, all 28 blocks          | stock fp           |       28/28 (100%) | wikitext2  |     0.088 | 0.112 |  ±0.018 |
+| 7      | 1-bit 14–20 (7L)                             | stock fp           |         7/28 (25%) | wikitext2  |     0.024 | 0.036 |  ±0.010 |
 
-_Table and all charts regenerate from the raw JSONs: `python3 gen_charts.py` (run list lives in `ALL_RUNS`)._
+### B. Runs with no GSM8K number
 
-### B. Runs with no GSM8K number (diagnostics / other models / broken)
-
-| # | Scope | Calib | Result | Status |
-| --- | ----- | ----- | ------ | ------ |
-| 2 | Qwen3-1.7B middle_half (7–20) | wikitext2 | PPL 19.22, ARC-c at chance — PPL hides collapse | ✅ |
-| 3 | **gemma-3-1b**, all 28 layers | wikitext2 | PPL 61.21, GSM8K 0.0 | ✅ |
-| 4 | Qwen3-1.7B all 1-bit vs fp (generation drift) | — | 0/256 tokens match fp; dark band 15–21 | ✅ |
-| 13b | **gemma-3-1b**, all layers | metamathqa | GSM8K 0.048, PPL 306 — calib can't rescue zero anchor | ✅ |
-| 11 | bpw sweep (0.8 / 0.9) | — | script written, **not run** | ⬜ todo |
-| 14 | eval-only on Exp 13 .pt (HumanEval / MATH-500 / asdiv) | — | **inconclusive** — asdiv 0.0 (metric bug), math500 unregistered task | ⚠️ broken |
-| 15 | eval-only on Exp 13 .pt — **minerva_math**, 7×250 | — | **0.1069 em / 0.1291 mv** — 33% of fp16, vs 67% on GSM8K | ✅ |
-| 15-fp | same, **fp16 baseline** (`FP_ONLY=1`) — retention denominator | — | **0.3091 em / 0.3903 mv** | ✅ |
+| #     | Scope                                        | Calib      | Result                                                                    | Status           |
+| ----- | -------------------------------------------- | ---------- | ------------------------------------------------------------------------- | ---------------- |
+| 2     | middle half (7–20)                           | wikitext2  | PPL 19.22, ARC-c at chance                                                | ✅               |
+| 3     | **gemma-3-1b**, all 28 blocks                | wikitext2  | PPL 61.21, GSM8K 0.0                                                      | ✅               |
+| 4     | all 1-bit vs fp, generation drift            | —          | 0/256 tokens match; dark band 15–21                                       | ✅               |
+| 13b   | **gemma-3-1b**, all blocks                   | metamathqa | GSM8K 0.048, PPL 306                                                      | ✅               |
+| 15    | Minerva MATH on the Exp 13 checkpoint, 7×250 | —          | 0.1069 em / 0.1291 mv                                                     | ✅               |
+| 15-fp | same, fp16 baseline (`FP_ONLY=1`)            | —          | 0.3091 em / 0.3903 mv                                                     | ✅               |
+| 11    | bpw sweep (0.8 / 0.9)                        | —          | script written, **not run**                                               | ⬜ todo          |
+| 14    | HumanEval / MATH-500 / ASDiv eval-only       | —          | HumanEval **pass@1 0.000** (real); asdiv metric bug, math500 unregistered | ⚠️ partly broken |
+| 20-fp | HumanEval fp16 baseline, 164 problems        | —          | **pass@1 0.378** — the retention denominator                              | ✅               |
 
 <details>
 <summary><b>Per-experiment detail</b></summary>
 
-#### Depth sweeps (Exp 7, 7b, 8) — where it breaks under wikitext2
+#### 1–6. Early diagnostics (Jul 10–19, wikitext2)
 
-Coarse 7-layer windows: 0:7 = 0.420 · 7:14 = 0.164 · 14:21 = **0.024** · 21:28 = 0.452. Fine 4-layer windows tiling all 28: 0.644 / 0.528 / 0.392 / 0.268 / **0.120** / 0.208 / 0.684 (trough 16–19). Both agree on a U-shape — but Exp 12 later shows this is calibration-driven, not intrinsic.
+- **1. Block 0 only — 0.660.** One layer is essentially free. MLP `up_proj` carries most of the
+  per-layer error, but block output stays at cosine 0.90 and downstream blocks absorb it.
+- **5. Blocks 0–1 — 0.612.** A small budget is survivable; block 1 is less fragile than block 0.
+- **6. Attention only, all 28 blocks — 0.088.** Refutes "the MLP is the weak point": sparing every
+  MLP and binarizing every attention projection still collapses. Sub-layer choice does not predict
+  end-task damage.
+- **2. Middle half — PPL 19.22, ARC-c at chance.** Origin of finding 5a.
+- **3 / 4. gemma all-1-bit, and the drift probe.** Full quantization is dead, not noisy.
+
+#### 7, 7b, 8. Depth sweeps — where it breaks under wikitext2
+
+- **Coarse 7-block windows:** 0–6 = 0.420 · 7–13 = 0.164 · 14–20 = **0.024** · 21–27 = 0.452.
+- **Fine 4-block windows tiling all 28:** 0.644 / 0.528 / 0.392 / 0.268 / **0.120** / 0.208 /
+  0.684 — trough at 16–19.
+- **Exp 7b, 3-block windows across the mid band** (Jul 20): 7–9 = 0.556 · 10–12 = 0.428 ·
+  13–15 = 0.372 · 16–18 = 0.320 · 19–21 = **0.212**. Monotonic decrease with the worst band at
+  19–21, not 16–19 — the trough moves with window size, which first suggested the U-shape was a
+  measurement artifact.
+- Paths: `results/Qwen3-1.7B__layers{7_10,10_13,13_16,16_19,19_22}__1p0bit/`.
 
 ![Fine-window depth sweep](report_charts/05_fine_sweep.png)
 
-**Exp 7b — 3-layer windows across the mid band** (Jul 20, wikitext2; previously only in `archive/EXPERIMENTS.md`): 7–9 = 0.556 · 10–12 = 0.428 · 13–15 = 0.372 · 16–18 = 0.320 · 19–21 = **0.212**. Monotonic decrease, worst band **19–21** — not 16–19. So the "trough" location moves with window size, another sign the U-shape is a measurement artifact rather than a fixed weak spot. Paths: `results/Qwen3-1.7B__layers{7_10,10_13,13_16,16_19,19_22}__1p0bit/`.
+#### 9. Protect the band, keep 8–23 fp — 0.272
 
-#### 9. Protect-the-band (keep 8–23 fp) — 0.272
+- 12 blocks 1-bit at the ends, middle spared, wikitext2.
+- Functional but below the 7-block window baseline (0.420), which established that stacked count
+  costs more than any single window predicts.
+- Path: `results/Qwen3-1.7B__keep8_23__1p0bit/`.
 
-12 layers 1-bit (~35% of weights), middle 8–23 fp. Functional but below the 7-layer robust-window baseline (0:7 = 0.420) — stacking 12 quantized layers costs more than any single window predicts. Established "budget dominates position." Path: `results/Qwen3-1.7B__keep8_23__1p0bit/`.
+#### 10. Same scope, MetaMathQA — 0.680
 
-#### 10. Protect-the-band + MetaMathQA — 0.680
+- Only `--calib_dataset` changed against Exp 9; 2.5× the accuracy at identical compression.
+- Path: `results/Qwen3-1.7B__keep8_23_metamathqa__1p0bit/`.
 
-Only `--calib_dataset` changed vs Exp 9. 2.5× accuracy at the same compression (~35% weights), no bit-width or scope change. Path: `results/Qwen3-1.7B__keep8_23_metamathqa__1p0bit/`.
+#### 12. Fine sweep under MetaMathQA — the U flattens
 
-#### 12. Fine sweep under MetaMathQA — U-shape flattens
+| window              | 0–3    | 4–7    | 8–11   | 12–15  | **16–19**  | 20–23  | 24–27  |
+| ------------------- | ------ | ------ | ------ | ------ | ---------- | ------ | ------ |
+| Exp 8 (wikitext2)   | 0.644  | 0.528  | 0.392  | 0.268  | **0.120**  | 0.208  | 0.684  |
+| Exp 12 (metamathqa) | 0.720  | 0.676  | 0.632  | 0.556  | **0.640**  | 0.620  | 0.668  |
+| Δ                   | +0.076 | +0.148 | +0.240 | +0.288 | **+0.520** | +0.412 | −0.016 |
 
-Every 4-layer window ≥ 0.556; trough 16–19 gains +0.52. Gain scales with prior fragility (robust ends barely move). No band to protect at the 4-layer scope. Paths: `results/Qwen3-1.7B__layers{0_4,…,24_28}_metamathqa__1p0bit/`.
+- Gain scales with prior fragility — the robust ends barely move.
+- No band worth protecting at 4-block scope.
+- Paths: `results/Qwen3-1.7B__layers{0_4,…,24_28}_metamathqa__1p0bit/`.
 
-| window | 0–3 | 4–7 | 8–11 | 12–15 | **16–19** | 20–23 | 24–27 |
-| ------ | ---- | ---- | ---- | ----- | --------- | ----- | ----- |
-| Exp 8 (wikitext2) | 0.644 | 0.528 | 0.392 | 0.268 | **0.120** | 0.208 | 0.684 |
-| Exp 12 (metamathqa) | 0.720 | 0.676 | 0.632 | 0.556 | **0.640** | 0.620 | 0.668 |
-| Δ | +0.076 | +0.148 | +0.240 | +0.288 | **+0.520** | +0.412 | −0.016 |
+#### 13. Majority quantize, keep only 16–19 — 0.472
 
-#### 13. Majority-quantize (keep only 16–19 fp) — 0.472
+- 24/28 blocks 1-bit (86%), trough spared at bf16, MetaMathQA.
+- Doubling quantized blocks from 12 to 24 costs 0.680 → 0.472 and still clears target.
+- The accuracy-best checkpoint, and the one evaluated on Minerva and HumanEval.
+- Path: `results/Qwen3-1.7B__keep16_19_metamathqa__1p0bit/`.
 
-24/28 layers 1-bit (~86%), only the trough 16–19 kept fp, MetaMathQA. Doubling quantized layers 12 → 24 costs 0.680 → 0.472 — still clears target. **Open Q:** under MetaMathQA the trough is no longer specially fragile, so keeping *any* 4 layers fp may score the same — driver is the 24-vs-28 count, not that 16–19 is protected. Path: `results/Qwen3-1.7B__keep16_19_metamathqa__1p0bit/`.
+#### 13b. All blocks 1-bit + MetaMathQA on gemma-3-1b — 0.048
 
-#### 13b. All-layers 1-bit + MetaMathQA (gemma-3-1b) — 0.048
+- GSM8K 0.048, wikitext2 PPL 306, against 0.000 under wikitext2 calibration.
+- Calibration domain cannot rescue a model with no bit-width floor.
+- Still the only end-task measurement of the zero-floor case, and it is on the wrong model.
+- Log: `logs/gemma-3-1b-it__all__1p0bit__metamathqa__20260723_083841.log`.
 
-Dead model: GSM8K 0.048, wikitext2 ppl 306. Exp 3 (wikitext) was 0.0 — metamathqa lifts it a hair but nowhere near usable. **Calibration domain cannot rescue a zero-anchor model.** Confirms the anchor is mandatory. Log: `logs/gemma-3-1b-it__all__1p0bit__metamathqa__20260723_083841.log`.
+#### 16 / 17. QuantX-scaled and rotated bases — 0.372 and 0.328
 
-#### 16. QuantX-scaled base, keep 16–19 fp — 0.372 / 0.444
+- Input is a QuantX scaling-only or rotation-only Qwen3-1.7B checkpoint on the Lightning studio (a
+  local directory, not a Hub id), bind-mounted read-only at the same absolute path inside the
+  container.
+- Scope and recipe identical to Exp 13 and to each other, so the scaled-vs-rotated comparison is
+  clean.
+- Rotated is worst on both metrics and degrades per-block PPL ×14.3 against stock's ×8.2 —
+  rotation makes the residual stream _harder_ for ADMM to reconstruct at 1 bit, not easier.
+- Together they answer Exp 16's open question: the loss is not specific to scaling, and the more
+  aggressive transform costs more.
+- Paths: `results/qwen3-1.7b-{scaled,rotated}__keep16_19_metamathqa__1p0bit/`.
+- _Run note:_ Exp 16 pinned `--gsm8k_batch_size 8`; Exp 17 left it on `auto` (probed to 32). Batch
+  size affects throughput, not the score, so the comparison stands — but pin it in future runs.
 
-Input = QuantX scaling-only Qwen3-1.7B (`qwen3-1.7b-scaled`, local dir bind-mounted RO), same scope as Exp 13. Compressed size 3.15 GB. Pre-scaling doesn't help NanoQuant's 1-bit path; clears 0.42 on flex only. Path: `results/qwen3-1.7b-scaled__keep16_19_metamathqa__1p0bit/`. Log: `logs/qwen3-1.7b-scaled__keep16_19_metamathqa__1p0bit__20260728_100036.log`.
+#### 18. Anchor position — keep 12–15 instead of 16–19 — 0.452
 
-#### 17. QuantX-rotated base, keep 16–19 fp — 0.328 / 0.384
+- Same as Exp 13 with the spared blocks moved: 0.452 vs 0.472 against ±0.032 on each, so
+  statistically indistinguishable.
+- The driver is the count of blocks held above 1 bit, not which ones.
+- Path: `results/Qwen3-1.7B__keep12_15_metamathqa__1p0bit/`.
 
-Input = QuantX block-Hadamard **rotation-only** Qwen3-1.7B (`qwen3-1.7b-rotated`), identical scope and recipe to Exp 16 so the scaled-vs-rotated comparison is apples-to-apples. **Worst of the three bases** on both metrics; misses 0.42 on flex too. Per-block PPL degrades ×14.3 end-to-end vs stock's ×8.2, i.e. rotation makes the residual stream *harder* for ADMM to reconstruct at 1 bit, not easier. Path: `results/qwen3-1.7b-rotated__keep16_19_metamathqa__1p0bit/`. Log: `logs/qwen3-1.7b-rotated__keep16_19_metamathqa__1p0bit__20260728_130511.log`.
+#### 19. INT4 anchor, nothing spared — 0.448
 
-This answers Exp 16's open question — the loss is not specific to scaling. **Any** QuantX pre-transform of the weight space costs NanoQuant accuracy, and the more aggressive transform (rotation) costs more. See finding 4 above and `report_charts/11_base_transform.png`.
+- `--quant_layers all --int4_layers 16,17,18,19 --int4_group_size 128 --int4_method rtn`,
+  MetaMathQA, otherwise identical to Exp 13.
+- Every block is quantized; blocks 16–19 land at 4.25 bpw instead of 16.
+- GSM8K 0.448, strict = flex (no format damage).
+- Decoder 1.453 bpw over 1.41 B weights, 244.0 MiB stored; whole model 4.085 bpw, 837.8 MiB.
+- Per-layer INT4 reconstruction error ~0.010–0.013 normalized. Compression took 1 h 22 m on the
+  studio GPU.
+- **Three implementation traps, each of which would silently corrupt a result:**
+  - `--int4_layers` takes precedence over `--quant_layers`, and an _empty_ `--int4_layers` means
+    none — whereas an empty `--quant_layers` means all.
+  - The INT4 config has to appear in the run name: `from_pretrained_quantize` returns early when
+    the `.pt` already exists, so a colliding name loads a previous 1-bit checkpoint and reports it
+    as an INT4 result.
+  - The layer resolver treats `a:b` as half-open, so `16:19` would be three blocks — hence the
+    explicit comma list.
+- Path: `results/Qwen3-1.7B__int4_16_17_18_19_g128_metamathqa__1p0bit/`.
+- Log: `logs/Qwen3-1.7B__int4_16_17_18_19_g128_metamathqa__1p0bit__20260730_122759.log`.
 
-_Run note: Exp 16 pinned `--gsm8k_batch_size 8`; Exp 17 left it on `auto` (probed to 32). Batch size affects throughput, not the score, so the comparison stands — but pin it in future runs for exactness._
+#### 14. Extra benchmarks — HumanEval real, MATH-500 and ASDiv broken
 
-#### 18. Anchor position — keep 12–15 fp instead of 16–19 — 0.452
+Eval-only runs against the Exp 13 and Exp 12 checkpoints.
 
-Same as Exp 13, anchor moved from 16–19 to 12–15. **0.452 vs 0.472** — a 0.020 gap against ±0.032 stderr on each, so statistically indistinguishable. Confirms the report's standing hypothesis: the driver is the *count* of fp layers (24 quantized vs 28), not which four are protected. Path: `results/Qwen3-1.7B__keep12_15_metamathqa__1p0bit/`. Logs: `logs/Qwen3-1.7B__keep12_15_metamathqa__1p0bit__2026072*.log`.
+- **HumanEval was mis-filed here as broken.** It ran to completion over all 164 problems and
+  returned `pass@1 0.000`; fp16 scores 0.378 through the same path, so that zero is a real
+  measurement of the checkpoint, not a wiring failure. See the HumanEval push in Next.
+- **`math500` is not a registered lm-eval 0.4.12 task** —
+  `Spec 'math500' is not a registered task/group/tag name or valid YAML path`. A task-name bug in
+  `14_run_extra_benchmarks.sh`, not an extraction bug.
+- **`asdiv` returns acc 0.0 / stderr 0.0 on _both_ checkpoints**, including the one scoring GSM8K
+  0.720. A model that good cannot be at zero on ASDiv, so this is an answer-extraction mismatch in
+  how the harness scores that task. Do not cite the asdiv number.
+- **The harness itself is sound.** `arc_challenge` on the Exp 12 checkpoint returned acc 0.344 /
+  acc_norm 0.372 over 250 samples, and `minerva_math` and `humaneval` both work. Only those two
+  task wirings are broken.
 
-#### 14. Extra benchmarks (HumanEval / MATH-500 / ASDiv) — ⚠️ broken
+#### 15. Minerva MATH, Exp 13 checkpoint vs fp16 — 33% retention
 
-Eval-only runs against the Exp 13 and Exp 12 checkpoints. **Do not cite these numbers.** Two separate causes, both identified from the logs:
+Both sides: `minerva_math` group, 7 subtasks × 250 = 1 750 problems, harness-default 4-shot,
+sympy-checked, batch 8.
 
-1. **`math500` is not a registered lm-eval task** in the container's `lm_eval 0.4.12` — the exact error is `Spec 'math500' is not a registered task/group/tag name or valid YAML path`. It's a task-*name* bug in `14_run_extra_benchmarks.sh`, not an extraction bug.
-2. **`asdiv` returns acc 0.0 / stderr 0.0** on *both* checkpoints — including `layers0_4_metamathqa`, which scores GSM8K 0.720. A model that good cannot be at 0.0 on ASDiv, so this is a genuine metric/answer-extraction mismatch in how the harness scores that task.
+| Subtask              |            fp16 em |           1-bit em |            fp16 mv |           1-bit mv | retention (mv) |
+| -------------------- | -----------------: | -----------------: | -----------------: | -----------------: | -------------: |
+| prealgebra           |              0.544 |              0.252 |              0.660 |              0.284 |          0.430 |
+| algebra              |              0.508 |              0.200 |              0.624 |              0.248 |          0.397 |
+| geometry             |              0.256 |              0.076 |              0.324 |              0.104 |          0.321 |
+| counting_and_prob    |              0.312 |              0.104 |              0.400 |              0.116 |          0.290 |
+| intermediate_algebra |              0.120 |              0.028 |              0.152 |              0.040 |          0.263 |
+| precalc              |              0.136 |              0.032 |              0.216 |              0.044 |          0.204 |
+| num_theory           |              0.288 |              0.056 |              0.356 |              0.068 |          0.191 |
+| **aggregate (1750)** | **0.3091 ±0.0105** | **0.1069 ±0.0071** | **0.3903 ±0.0109** | **0.1291 ±0.0077** |      **0.331** |
 
-Debug runs on the Exp 12 checkpoint show the harness itself is sound: `arc_challenge` returned **acc 0.344 / acc_norm 0.372** (250 samples) — real numbers, correctly extracted. So `eval_benchmarks.py`'s load-and-evaluate path works; only those two task wirings are broken. Logs: `logs/Qwen3-1.7B__{keep16_19,layers0_4}_metamathqa__1p0bit__extra_bench__*.log`.
-
-#### 15. Minerva MATH, ship config vs fp16 — **only 33% retention** ⚠️
-
-First non-GSM8K generative benchmark with a matched fp16 baseline. Both runs: `minerva_math` group, 7 subtasks × 250 = 1750 problems, harness-default 4-shot, sympy-checked, batch 8. Quantized side is the Exp 13 checkpoint (`keep16_19_metamathqa`, 24/28 layers 1-bit).
-
-| Subtask | fp16 em | 1-bit em | fp16 math_verify | 1-bit math_verify | retention (mv) |
-|---|---|---|---|---|---|
-| prealgebra | 0.544 | 0.252 | 0.660 | 0.284 | 0.430 |
-| algebra | 0.508 | 0.200 | 0.624 | 0.248 | 0.397 |
-| geometry | 0.256 | 0.076 | 0.324 | 0.104 | 0.321 |
-| counting_and_prob | 0.312 | 0.104 | 0.400 | 0.116 | 0.290 |
-| intermediate_algebra | 0.120 | 0.028 | 0.152 | 0.040 | 0.263 |
-| precalc | 0.136 | 0.032 | 0.216 | 0.044 | 0.204 |
-| num_theory | 0.288 | 0.056 | 0.356 | 0.068 | 0.191 |
-| **aggregate (1750)** | **0.3091 ± 0.0105** | **0.1069 ± 0.0071** | **0.3903 ± 0.0109** | **0.1291 ± 0.0077** | **0.331** |
-
-**This is the most important negative result in the study.** GSM8K said the ship config retains 67% of dense performance (0.472 / 0.700). Minerva MATH says it retains **33%** (0.1291 / 0.3903) — GSM8K overstates the config's robustness by roughly 2×. The gap is not noise: the aggregate is 1750 problems and the two intervals are ~15 stderr apart.
-
-Charted in `report_charts/13_minerva.png` (see finding 6): per-subtask fp16 vs 1-bit on the left, and retention against the subtask's own fp16 score on the right. The retention spread is not random — it tracks dense difficulty at **r = 0.82**, so "harder subtask ⇒ smaller surviving fraction" is a gradient across all seven, not a prealgebra-vs-num_theory anecdote.
-
-Reading it:
-
-- **GSM8K is not a sufficient acceptance test for this quantizer.** It is grade-school single-to-few-step arithmetic, and it happens to be the calibration domain (MetaMathQA is GSM8K/MATH-style). Minerva MATH is competition multi-step math. The 67%→33% drop between them is the cost of everything GSM8K doesn't probe. Any future config decision made on GSM8K alone should be re-checked here before shipping.
-- **Damage concentrates on the hard subtasks.** Retention runs ~0.40–0.43 on prealgebra/algebra but ~0.19–0.26 on num_theory, precalc, and intermediate_algebra. Quantization is not a uniform accuracy tax; it disproportionately removes the long-chain reasoning the hard subtasks need. `num_theory` is the worst hit (0.191) despite fp16 handling it moderately well (0.356), so this tracks reasoning depth more than raw fp16 difficulty.
-- **The difficulty gradient is a property of the benchmark, not evidence of preserved reasoning.** fp16 also falls prealgebra 0.660 → intermediate_algebra 0.152. What quantization does is *steepen* it: the fp16 easy:hard spread is 4.3×, the 1-bit spread is 7.1×. (An earlier draft of this section read the gradient's survival as a positive signal — with the baseline in hand, that reading is wrong.)
-- **`math_verify` > `exact_match` by ~2 points on both sides**, so it's answer-formatting loss, not capability, and it does not distort the retention ratio (em retention 0.346 vs mv 0.331). Cite `math_verify` as capability, `exact_match` as strict.
-
-Paths: `results/Qwen3-1.7B__keep16_19_metamathqa__1p0bit/extra_benchmarks_minerva_math_results.json` (1-bit) and `results/Qwen3-1.7B__fp_baseline/fp_baseline_minerva_math_results.json` (fp16). Logs: `logs/Qwen3-1.7B__keep16_19_metamathqa__1p0bit__minerva_math__20260729_111606.log`, `logs/Qwen3-1.7B__fp_baseline__minerva_math__20260729_124437.log`.
-
-_Two harness fixes were needed to get here, both now in the repo:_ the image lacked lm-eval's `math` extra (`minerva_math` builds its prompt templates through sympy/math_verify at **task-load** time and hard-errors without them), and script 15 defaulted to the wrong checkpoint. `sympy` / `math_verify` / `antlr4-python3-runtime==4.11` are baked into the Dockerfile, with an install-if-missing preflight in script 15 so an un-rebuilt image still runs.
-
-#### 1–6. Early diagnostics
-
-- **1. Layer-0-only 0.660** — one layer is essentially free; MLP up_proj carries most per-layer error but layer output stays cos 0.90 (absorbed downstream).
-- **5. Layers 0–1 0.612** — a small budget is survivable; L1 less fragile than L0.
-- **6. Attention-only 0.088** — refutes "MLP is the weak point"; still collapses. Sub-layer choice doesn't predict end-task damage.
-- **2. Middle-half PPL 19 / ARC-c chance** — perplexity hides collapse.
-- **3/4. gemma all-1-bit & drift** — full quantization is dead, not noisy.
+- `math_verify` runs ~2 points above `exact_match` on both sides, so that difference is answer
+  formatting rather than capability, and it does not distort the ratio (em retention 0.346 vs mv
+  0.331). Quote `math_verify` as capability, `exact_match` as strict.
+- `num_theory` is the worst hit (0.191) despite fp16 handling it moderately well (0.356), so the
+  damage tracks reasoning depth more than raw dense difficulty.
+- **Two harness fixes were needed and are now in the repo:** the image lacked lm-eval's `math`
+  extra (`minerva_math` builds its prompt templates through sympy/math_verify at _task-load_ time
+  and hard-errors without them), and script 15 defaulted to the wrong checkpoint. `sympy` /
+  `math_verify` / `antlr4-python3-runtime==4.11` are baked into the Dockerfile, with an
+  install-if-missing preflight in script 15 so an un-rebuilt image still runs.
+- Paths: `results/Qwen3-1.7B__keep16_19_metamathqa__1p0bit/extra_benchmarks_minerva_math_results.json`
+  and `results/Qwen3-1.7B__fp_baseline/fp_baseline_minerva_math_results.json`.
 
 </details>
 
 ---
 
-## Next (goal: max compression at GSM8K ≥ 0.42)
+## Next
 
-1. Minimum fp anchor: keep 3, 2, 1 layer fp under MetaMathQA; determine the floor that still clears 0.42. No code change (`--quant_layers`). **Highest value remaining.**
-2. Sub-1-bit: bits 0.8 / 0.9 on the Exp 13 scope (`11_run_bpw_sweep_experiment.sh`, written but never run).
-3. Qwen3 zero-anchor control: all 28 layers 1-bit on Qwen3-1.7B + MetaMathQA, to replace the gemma-3-1b stand-in for the collapse claim. Cheap, closes the one gap in the budget curve.
-4. Variable bit-width per layer (code change: `bits_per_layer` through `NanoQuantConfigDataclass` → `calculate_ranks` → `compress_block_recon`). Only if 1–3 leave a gap.
+Ordered by value. The goal is still maximum compression at GSM8K ≥ 0.42, but a GSM8K number alone
+no longer qualifies a configuration — both fp16 denominators (Minerva 0.3903, HumanEval 0.378) are
+measured, so each cross-check costs one eval run.
 
-**Reprioritized by Exp 15:** the anchor-floor sweep (item 1) should be scored on **both** GSM8K and Minerva MATH. A config that clears GSM8K 0.42 at 1–3 fp layers may be near-useless on harder math, and GSM8K alone cannot see that. Script 15 now runs the fp baseline alongside the checkpoint, so the retention figure comes for free — the fp16 Minerva denominator (0.3903 mv) is already measured and does not need re-running.
+1. **How low can the anchor go?** Two untested dimensions, both cheap: _count_ (3, 2, 1 INT4 blocks
+   instead of 4) and _width_ (2- or 3-bit anchors instead of INT4). Finding 3 puts the floor between
+   1 and 4 bits on 4 blocks and no closer. The count sweep needs no code change; the width sweep
+   needs a 2/3-bit path.
+2. **Qwen3 zero-floor control.** All 28 blocks 1-bit on Qwen3-1.7B + MetaMathQA, replacing the
+   gemma-3-1b stand-in in the budget curve. One run, closes the weakest claim in the report.
+3. **Minerva and HumanEval on the Exp 19 checkpoint.** Both retention figures are measured on the
+   bf16-anchor checkpoint. The INT4-anchor checkpoint is the one that would ship and has never been
+   scored outside GSM8K.
+4. **Sub-1-bit.** `bits` 0.8 / 0.9 on the Exp 19 scope (`11_run_bpw_sweep_experiment.sh`, written
+   but never run). Worth less than it looks: the decoder is already 1.45 bpw and embeddings are 71%
+   of the checkpoint.
+5. **Embedding quantization.** Untouched, and now the largest remaining term — 593.7 MiB of an
+   837.7 MiB checkpoint. Probably the biggest available win in whole-model bpw.
+6. **Per-layer variable bit width.** A generalization of finding 3: a width per block instead of one
+   anchor width for four blocks. Code change through `NanoQuantConfigDataclass` →
+   `calculate_ranks` → `compress_block_recon`. Only if 1–3 leave a gap.
 
-**Closed:** anchor position (Exp 18 — interchangeable) · QuantX pre-transform, both scaling and rotation (Exp 16/17 — both hurt; branch dropped) · Minerva MATH wiring + fp16 baseline (Exp 15 — both done; 33% retention).
+### The HumanEval push (in progress, uncommitted)
 
-**Blocked:** `humaneval` / `math500` / `asdiv` (Exp 14) — task-name and metric bugs, unrelated to the Minerva path. Fix before reporting those three.
+- **What is landing:** code calibration sets (`mbpp`, `magicoder`, `evol_codealpaca`,
+  `python_code`) plus comma-separated calibration mixing in `src/nanoquant/utils/data_utils.py`,
+  and scripts `19_run_humaneval_eval.sh` / `20_run_quantize_code_calib.sh`. This applies finding 1's
+  in-domain-calibration lever to code.
+- **Numbers to beat,** all at limit 250 (= all 164 HumanEval problems, this harness):
 
-_Compare only within equal bit-budget **and** same calib set — layer count, bpw, and calibration domain all dominate the score._
+| Model                                   | HumanEval pass@1 | vs fp16 |
+| --------------------------------------- | ---------------: | ------: |
+| fp16 Qwen3-1.7B                         |        **0.378** |       — |
+| **Bonsai** (competitor)                 |        **0.323** |   0.854 |
+| NanoQuant 24/28 1-bit, wikitext2 calib  |            0.000 |   0.000 |
+| NanoQuant 24/28 1-bit, metamathqa calib |            0.000 |   0.000 |
+
+- **HumanEval scoring is not broken.** fp16 scores 0.378 through the same path, so the quantized
+  0.000 is a real result. Exp 14's wiring bugs are `math500` and `asdiv` only.
+- **0.000 across 164 problems is collapse, not weakness.** Even a poor 1.7B solves the trivial
+  problems, so the failure mode needs reading before more configs are spent.
+  `19_run_humaneval_eval.sh` defaults to `LOG_SAMPLES=1` for exactly that: prose or looping output
+  means code capability is gone, whereas near-correct bodies with broken indentation or a missed
+  stop token would be formatting damage — the same distinction the GSM8K strict-vs-flexible gap
+  measures in finding 4.
+- **Calibration alone probably will not clear Bonsai.** 0.323/0.378 is **85% retention**, above
+  anything measured here: 67% on GSM8K, which is this quantizer's _own_ calibration domain, and 33%
+  on Minerva MATH. HumanEval is long structured generation, i.e. the Minerva regime rather than the
+  GSM8K one.
+- **So treat code calibration as necessary but not sufficient,** and sweep anchor width/count
+  (item 1) on HumanEval in the same pass — `INT4_LAYERS` in script 20 is the knob that trades bpw
+  for pass@1.
+
+**Closed:** anchor position (Exp 18 — interchangeable) · QuantX pre-transforms, scaling and rotation
+(Exp 16/17 — both hurt, branch dropped) · Minerva wiring and fp16 baseline (Exp 15) · whether the
+anchor must be full precision (Exp 19 — it must not) · HumanEval wiring and fp16 baseline
+(Exp 14 / 20-fp — works, 0.378 dense).
+
+**Blocked:** `math500` (unregistered task name in lm-eval 0.4.12) and `asdiv` (metric returns 0.0
+even on a GSM8K-0.720 checkpoint), both from Exp 14 and both unrelated to the working GSM8K,
+Minerva and HumanEval paths.
 
 ---
 
 <details>
-<summary>Housekeeping</summary>
+<summary><b>Reproducing this</b></summary>
 
-- Regenerate charts: `python3 gen_charts.py` → rebuilds all PNGs in `report_charts/` from raw JSONs (and, for the per-block PPL panel, from the run logs). Run list for the master chart/table lives in `ALL_RUNS` / `HEADLINE` at the bottom of that file — add new runs there.
-- Chart index: 01/01b drift · 02 configs · 03 sub-layer · 04 fragility · 05/05a depth sweeps · 06 calib lever · 07/08 fine-sweep compare · **09 headline configs ranked** · **10 budget curve** · **11 base transforms** · **12 anchor position**.
-- `results/` nests as `results/results/…` (docker mount artifact); new runs write `results/<run_name>/`.
-- `src/nanoquant/` edits need `docker compose build` before the next run (package installed non-editable), or mount the edited file RO over the installed path (scripts 10/12 do this for the calib-dataset change).
-- Calibration datasets: `wikitext2`, `c4`, `openwebmath`, `proofpile`, plus in-domain math QA `gsm8k`, `metamathqa`, `orca_math`. Select via `--calib_dataset`.
-- **Extra-benchmark eval partly broken** — `asdiv` scores 0.0 (metric mismatch) and `math500` is not a registered lm-eval 0.4.12 task name. `arc_challenge` and `minerva_math` both work, so the harness itself is fine. See Exp 14 detail.
-- **`minerva_math` needs lm-eval's `math` extra** (`sympy`, `math_verify`, `antlr4-python3-runtime==4.11`) — it builds prompt templates at *task-load* time and hard-errors without them. Now in the Dockerfile; script 15 also installs-if-missing so an un-rebuilt image still runs. Rebuild (`docker compose build nanoquant`) to make that preflight a no-op.
-- **fp16 baselines:** `eval_benchmarks.py --fp_baseline` scores the unquantized Hub model on the same tasks (no `.pt`, no calibration) and writes `fp_baseline_<tasks>_results.json` into `results/<model>__fp_baseline/`. Script 15 runs quantized + baseline by default; `SKIP_FP=1` for quantized only, `FP_ONLY=1` for baseline only.
-- **Checkpoints (`.pt`) live on the Lightning studio, not in this repo checkout** — `checkpoints/` is empty locally, so eval-only scripts (14, 15) must run there. They now list what's present when the requested `.pt` is missing.
-- **QuantX-base runs (Exp 16/17):** input is a QuantX scaling-only or rotation-only checkpoint on the Lightning studio (local dir, not a HF id), bind-mounted RO at the same absolute path inside the container. See `16_run_quantize_scaled_keep16_19.sh` and `17_run_quantize_rotated_keep16_19.sh`.
-- **Across different base transforms, compare relative PPL degradation, not absolute PPL** — the transforms shift the pre-quantization starting point (block-0 PPL 19.7 stock / 11.8 scaled / 13.8 rotated), so absolute end PPL ranks them backwards.
-- Old reports archived in `archive/`.
+- **Charts and the master table** regenerate from the raw result JSONs (and, for the per-block PPL
+  panels, from the run logs): `python3 gen_charts.py`. New runs go in `ALL_RUNS`, and in `HEADLINE`
+  if they belong on chart 09.
+- **Chart index:** 01/01b drift · 02 early configs · 03 sub-layer error · 04 fragility · 05/05a
+  depth sweeps · 06 calibration lever · 07/08 fine-sweep comparison · **09 headline configs
+  ranked** · **10 budget curve** · 11 base transforms · 12 anchor position · 13 Minerva MATH ·
+  **14 INT4 vs bf16 anchor**.
+- **Script numbers do not map cleanly to experiment numbers.** Some scripts were edited in place to
+  run a follow-up: `18_run_quantize_int4_trough.sh` is Exp 19, and
+  `13_run_quantize_majority_experiment.sh` currently carries **Exp 18's** layer list (`keep 12–15`)
+  rather than Exp 13's (`0–15,20–27`). Trust the `config.quant_layers` field in each run's
+  `experiment_results.json` over any script.
+- **INT4 correctness** is checked without a GPU or a model download: `python verify_int4.py` and
+  `python verify_int4_roundtrip.py`.
+- **`src/nanoquant/` edits need `docker compose build`** before the next run — the package is
+  installed non-editable. Alternatively mount the edited file read-only over the installed path, as
+  scripts 10 and 12 do for the calibration-dataset change.
+- **Checkpoints (`.pt`) live on the Lightning studio, not in this checkout.** `checkpoints/` is
+  empty locally, so eval-only scripts (14, 15, 19) must run there. They list what is present when
+  the requested `.pt` is missing.
+- **`results/` nests as `results/results/…`** for older runs — a docker mount artifact. New runs
+  write `results/<run_name>/`.
+- **fp16 baselines:** `eval_benchmarks.py --fp_baseline` scores the unquantized Hub model on the
+  same tasks (no `.pt`, no calibration) and writes `fp_baseline_<tasks>_results.json` into
+  `results/<model>__fp_baseline/`. Script 15 runs quantized + baseline by default; `SKIP_FP=1` for
+  quantized only, `FP_ONLY=1` for baseline only.
+- **HumanEval needs code execution enabled** — `eval_benchmarks.py` sets `HF_ALLOW_CODE_EVAL=1` and
+  `confirm_run_unsafe_code=True` automatically for `humaneval` and `mbpp` tasks.
+- **Known-broken evals:** `asdiv` (metric mismatch) and `math500` (not a registered lm-eval 0.4.12
+  task name). `arc_challenge`, `gsm8k`, `minerva_math` and `humaneval` all work.
+- **Superseded reports** are in `archive/` (`REPORT_2026-07-29.md`, `new_report_2026-07-28.md`, and
+  older HTML).
 
 </details>
 
-_NanoQuant · Qwen3-1.7B 1-bit study · consolidated 2026-07-29_
+_NanoQuant · Qwen3-1.7B · 1-bit and mixed-precision study · 2026-08-04_

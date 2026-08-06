@@ -3,6 +3,7 @@
 
 import os
 import random
+import re
 
 import datasets
 import numpy as np
@@ -240,6 +241,211 @@ def _generate_qa_samples(hf_name, hf_config, split, q_field, a_field,
     return samples
 
 
+def _strip_markdown_fences(text):
+    """
+    Return only the fenced code blocks of an instruct-style answer, or the text unchanged
+    when it has no fences.
+
+    Instruct code corpora (Magicoder, Evol-Instruct-Code) wrap their solutions in
+    ```python fences and surround them with prose explanation. HumanEval scores a raw
+    source-code completion, so calibrating on the prose teaches the wrong activation
+    statistics; keeping only the fenced bodies makes the sample look like a Python file.
+    """
+    blocks = re.findall(r"```(?:[a-zA-Z0-9_+-]*)\n(.*?)```", text, flags=re.DOTALL)
+    return "\n\n".join(b.strip() for b in blocks) if blocks else text
+
+
+def _generate_concat_samples(row_texts, num_samples_to_generate, tokenizer, seq_len, seed, desc):
+    """
+    Build calibration windows from an iterable of short documents.
+
+    Tokenizes rows one at a time into a single token stream, stops as soon as the stream
+    holds enough tokens for the requested windows, then random-slices ``seq_len`` windows
+    out of it (the same concatenate-then-slice shape as the wikitext and QA paths).
+
+    Unlike ``_generate_qa_samples`` this never materialises the corpus as one string:
+    code corpora run to tens of millions of tokens, where a single ``tokenizer(all_text)``
+    call over the full split dominates the runtime of the whole quantize job.
+
+    Documents are separated by a blank line so a window never fuses one file's tail onto
+    the next file's head without a boundary the model saw during pretraining.
+    """
+    set_seed(seed)
+
+    if num_samples_to_generate == 0:
+        return []
+
+    # 1.5x the strict minimum: enough slack that random slices aren't near-duplicates,
+    # without tokenizing a corpus far larger than the calibration set needs.
+    target_tokens = int(num_samples_to_generate * seq_len * 1.5) + seq_len
+    sep_ids = tokenizer("\n\n", add_special_tokens=False)['input_ids']
+
+    stream, n_rows = [], 0
+    pbar = trange(target_tokens, desc=f"Tokenizing {desc}", unit="tok")
+    for text in row_texts:
+        if not text:
+            continue
+        ids = tokenizer(text, add_special_tokens=False, truncation=False)['input_ids']
+        stream.extend(ids)
+        stream.extend(sep_ids)
+        n_rows += 1
+        pbar.update(min(len(ids) + len(sep_ids), max(0, target_tokens - pbar.n)))
+        if len(stream) >= target_tokens:
+            break
+    pbar.close()
+    print(f"Collected {len(stream)} tokens from {n_rows} documents of {desc}.")
+
+    if len(stream) <= seq_len:
+        raise ValueError(
+            f"{desc} yielded only {len(stream)} tokens, not enough for seq_len={seq_len}. "
+            f"Either the corpus is smaller than one window or the text/code fields are empty."
+        )
+
+    stream = torch.tensor(stream, dtype=torch.long)
+    samples = []
+    for _ in trange(num_samples_to_generate, desc=f"Slicing {desc}"):
+        i = random.randint(0, stream.shape[0] - seq_len - 1)
+        inp = stream[i:i + seq_len]
+        assert inp.shape[0] == seq_len
+        samples.append({'input_ids': inp.tolist(), 'attention_mask': [1] * seq_len})
+    return samples
+
+
+def _generate_code_samples(hf_name, hf_config, split, num_samples_to_generate, tokenizer,
+                           seq_len, seed, text_column=None, prompt_field=None, code_field=None,
+                           template="{q}\n{a}", code_only=False, streaming=False):
+    """
+    Generate calibration samples from a code corpus.
+
+    Two row shapes are supported:
+
+    * raw source files — ``text_column`` names the column holding the file contents;
+    * prompt/solution pairs — ``prompt_field``/``code_field`` rendered through ``template``.
+
+    ``template`` is per-dataset on purpose. HumanEval hands the model a bare signature plus
+    docstring and scores the completion, so calibration text should look like a Python file:
+    the prompt goes in as a comment, not as an ``### Instruction:`` header, which would push
+    activations toward chat formatting the benchmark never uses. ``code_only`` additionally
+    drops the prose around fenced code blocks (see ``_strip_markdown_fences``).
+    """
+    print(f"\nProcessing code dataset: {hf_name} (config: {hf_config}, split: {split})")
+    ds = load_dataset(hf_name, hf_config, split=split, streaming=streaming) if hf_config \
+        else load_dataset(hf_name, split=split, streaming=streaming)
+
+    # Shuffle before taking rows: unshuffled, a streamed corpus contributes only its first
+    # few files (one repo, one style) and a local one only its lowest task ids.
+    ds = ds.shuffle(seed=seed, buffer_size=10000) if streaming else ds.shuffle(seed=seed)
+
+    def rows():
+        for row in ds:
+            if text_column is not None:
+                yield row.get(text_column)
+                continue
+            prompt, code = row.get(prompt_field), row.get(code_field)
+            if prompt is None or code is None:
+                continue
+            if code_only:
+                code = _strip_markdown_fences(code)
+            yield template.format(q=prompt, a=code)
+
+    return _generate_concat_samples(
+        rows(), num_samples_to_generate, tokenizer, seq_len, seed, desc=hf_name,
+    )
+
+
+# (hf_dataset_name, hf_config, text_column) for each long-document calibration source.
+# Math corpora expose long, formula-rich documents; they flow through the generic
+# streaming path in _generate_samples_from_dataset.
+CALIB_DATASETS = {
+    'wikitext2': ("Salesforce/wikitext", "wikitext-2-raw-v1", "text"),
+    'c4': ("allenai/c4", "en", "text"),
+    # --- Mathematics-focused calibration corpora ---
+    'openwebmath': ("open-web-math/open-web-math", None, "text"),
+    'proofpile': ("EleutherAI/proof-pile-2", "default", "text"),
+}
+
+# QA-style math-reasoning calibration corpora. Each entry:
+#   name -> (hf_dataset, hf_config, split, question_field, answer_field)
+# Docs are short (Q+A well under seq_len), so these are concatenated then random-sliced
+# (like wikitext) via _generate_qa_samples, not streamed/filtered by length.
+CALIB_QA_DATASETS = {
+    'gsm8k':      ("gsm8k",                                  "main", "train", "question", "answer"),
+    'metamathqa': ("meta-math/MetaMathQA",                   None,   "train", "query",    "response"),
+    'orca_math':  ("microsoft/orca-math-word-problems-200k", None,   "train", "question", "answer"),
+}
+
+# Code calibration corpora, for HumanEval-style code generation. Each entry:
+#   name -> dict of _generate_code_samples kwargs.
+#
+# Templates render each row as something that reads like a Python source file, because
+# HumanEval prompts with a bare signature + docstring and scores the raw completion. An
+# `### Instruction:` framing would calibrate on chat formatting the benchmark never emits.
+CALIB_CODE_DATASETS = {
+    # Tightest in-domain analog to HumanEval (NL spec -> single function), but only ~470
+    # rows across the three non-test splits, so windows overlap heavily at 128 samples.
+    # MBPP's own `test` split is held out here to keep the eval task clean.
+    'mbpp': dict(
+        hf_name="google-research-datasets/mbpp", hf_config="full",
+        split="train+validation+prompt",
+        prompt_field="text", code_field="code",
+        template="# {q}\n{a}\n",
+    ),
+    # Workhorse: 75k rows, permissive, prose stripped down to the fenced code bodies.
+    'magicoder': dict(
+        hf_name="ise-uiuc/Magicoder-OSS-Instruct-75K", hf_config=None, split="train",
+        prompt_field="problem", code_field="solution",
+        template="# {q}\n{a}\n", code_only=True,
+    ),
+    # Second instruct-style code set, useful as a replication of the `magicoder` result
+    # rather than a different capability.
+    'evol_codealpaca': dict(
+        hf_name="nickrosh/Evol-Instruct-Code-80k-v1", hf_config=None, split="train",
+        prompt_field="instruction", code_field="output",
+        template="# {q}\n{a}\n", code_only=True,
+    ),
+    # Raw Python source, no instruction text at all: the pure completion-style control.
+    # Distinguishes "needs code tokens" from "needs spec -> implementation pairs".
+    'python_code': dict(
+        hf_name="codeparrot/codeparrot-clean-valid", hf_config=None, split="train",
+        text_column="content", streaming=True,
+    ),
+}
+
+
+def _samples_for_calib_source(name, n_samples, tokenizer, seq_len, seed):
+    """Generate ``n_samples`` calibration windows from one named calibration source."""
+    if name in CALIB_CODE_DATASETS:
+        return _generate_code_samples(
+            num_samples_to_generate=n_samples, tokenizer=tokenizer,
+            seq_len=seq_len, seed=seed, **CALIB_CODE_DATASETS[name],
+        )
+
+    if name in CALIB_QA_DATASETS:
+        hf_name, hf_config, split, q_field, a_field = CALIB_QA_DATASETS[name]
+        return _generate_qa_samples(
+            hf_name, hf_config, split, q_field, a_field,
+            num_samples_to_generate=n_samples, tokenizer=tokenizer,
+            seq_len=seq_len, seed=seed,
+        )
+
+    assert name in CALIB_DATASETS, (
+        f"Unsupported calib_dataset '{name}'. Choose one of "
+        f"{list(CALIB_DATASETS) + list(CALIB_QA_DATASETS) + list(CALIB_CODE_DATASETS)}, "
+        f"a comma-separated mix of them, or a path to a saved dataset on disk."
+    )
+    dataset_name, dataset_config, text_column = CALIB_DATASETS[name]
+    return _generate_samples_from_dataset(
+        dataset_name=dataset_name,
+        dataset_config=dataset_config,
+        num_samples_to_generate=n_samples,
+        tokenizer=tokenizer,
+        seq_len=seq_len,
+        shuffle_buffer_size=10000,
+        seed=seed,
+        text_column=text_column,
+    )
+
+
 def prepare_dataset(model_id, quant_config):
     """
     Creates a calibration dataset from one or more datasets based on the given arguments
@@ -253,56 +459,28 @@ def prepare_dataset(model_id, quant_config):
 
     calib_data_type = quant_config['calib_dataset']
 
-    # (hf_dataset_name, hf_config, text_column) for each supported calibration source.
-    # Math corpora expose long, formula-rich documents suitable for calibration; they
-    # flow through the generic streaming path in _generate_samples_from_dataset.
-    CALIB_DATASETS = {
-        'wikitext2': ("Salesforce/wikitext", "wikitext-2-raw-v1", "text"),
-        'c4': ("allenai/c4", "en", "text"),
-        # --- Mathematics-focused calibration corpora ---
-        'openwebmath': ("open-web-math/open-web-math", None, "text"),
-        'proofpile': ("EleutherAI/proof-pile-2", "default", "text"),
-    }
-
-    # QA-style math-reasoning calibration corpora. Each entry:
-    #   name -> (hf_dataset, hf_config, split, question_field, answer_field)
-    # Docs are short (Q+A well under seq_len), so these are concatenated then random-sliced
-    # (like wikitext) via _generate_qa_samples, not streamed/filtered by length.
-    CALIB_QA_DATASETS = {
-        'gsm8k':      ("gsm8k",                                  "main", "train", "question", "answer"),
-        'metamathqa': ("meta-math/MetaMathQA",                   None,   "train", "query",    "response"),
-        'orca_math':  ("microsoft/orca-math-word-problems-200k", None,   "train", "question", "answer"),
-    }
-
     tokenizer = load_tokenizer(model_id)
 
-    if calib_data_type in CALIB_QA_DATASETS:
-        hf_name, hf_config, split, q_field, a_field = CALIB_QA_DATASETS[calib_data_type]
-        samples = _generate_qa_samples(
-            hf_name, hf_config, split, q_field, a_field,
-            num_samples_to_generate=quant_config['num_calib_samples'],
-            tokenizer=tokenizer,
+    # A comma-separated calib_dataset mixes sources in equal shares:
+    #   --calib_dataset magicoder,metamathqa   -> half code windows, half math windows.
+    # Needed because a single-domain calibration set buys its own benchmark at the expense
+    # of the others (wikitext2 -> metamathqa moved GSM8K 0.272 -> 0.680; the reverse trade
+    # is what a pure-code set would do to the banked GSM8K number).
+    parts = [p.strip() for p in calib_data_type.split(",") if p.strip()]
+    n_total = quant_config['num_calib_samples']
+    samples = []
+    for idx, part in enumerate(parts):
+        # Give the remainder to the last part so the shares sum to num_calib_samples.
+        n_part = n_total // len(parts) if idx < len(parts) - 1 else n_total - len(samples)
+        if len(parts) > 1:
+            print(f"\n=== Calibration mix {idx + 1}/{len(parts)}: {part} ({n_part} samples) ===")
+        # Offset the seed per part: a shared seed would make every part slice its stream at
+        # the same offsets, correlating the mix instead of diversifying it.
+        samples.extend(_samples_for_calib_source(
+            part, n_part, tokenizer,
             seq_len=quant_config['seqlen'],
-            seed=quant_config['seed'],
-        )
-    else:
-        assert calib_data_type in CALIB_DATASETS, (
-            f"Unsupported calib_dataset '{calib_data_type}'. Choose one of "
-            f"{list(CALIB_DATASETS) + list(CALIB_QA_DATASETS)} or a disk path."
-        )
-        dataset_name, dataset_config, text_column = CALIB_DATASETS[calib_data_type]
-
-        # Generate samples from each dataset
-        samples = _generate_samples_from_dataset(
-            dataset_name=dataset_name,
-            dataset_config=dataset_config,
-            num_samples_to_generate=quant_config['num_calib_samples'],
-            tokenizer=tokenizer,
-            seq_len=quant_config['seqlen'],
-            shuffle_buffer_size=10000,
-            seed=quant_config['seed'],
-            text_column=text_column,
-        )
+            seed=quant_config['seed'] + idx,
+        ))
 
     if not samples:
         raise ValueError(f"Could not generate any samples with sequence length {quant_config['seqlen']}.")

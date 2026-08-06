@@ -64,10 +64,49 @@ def parse_args():
     p.add_argument("--num_fewshot", type=int, default=-1,
                    help="-1 => harness default per task (humaneval=0-shot, math500=4-shot).")
     p.add_argument("--limit", type=int, default=250, help="Per-task sample limit.")
+    p.add_argument("--log_samples", action="store_true",
+                   help="Dump every per-sample generation to "
+                        "<output_dir>/<prefix>_<task>_samples.jsonl and print the first few. "
+                        "A score of exactly 0.0 is uninterpretable without this: it does not "
+                        "distinguish 'model emits prose / loops' from 'right logic, wrong "
+                        "indentation or stop token', which need different fixes.")
+    p.add_argument("--print_samples", type=int, default=5,
+                   help="How many logged generations to print into the run log (0 = none).")
     p.add_argument("--batch_size", default="auto",
                    help='Integer batch size, or "auto" to let the harness pick.')
     p.add_argument("--output_dir", default="results/eval_benchmarks")
     return p.parse_args()
+
+
+def dump_samples(samples_by_task, out_dir, prefix, n_print):
+    """
+    Write per-sample generations to JSONL and echo the first few into the run log.
+
+    Only the fields needed to read a failure are printed: the prompt tail (so the log
+    stays readable), the model's raw continuation, the post-filter answer the metric
+    actually scored, and that sample's score. On a code task the raw-vs-filtered pair is
+    what separates a capability failure from a formatting one — the same distinction the
+    GSM8K strict-vs-flexible gap measures.
+    """
+    for task, samples in samples_by_task.items():
+        out_file = out_dir / f"{prefix}_{task}_samples.jsonl"
+        with open(out_file, "w") as f:
+            for s in samples:
+                f.write(json.dumps(s, default=str) + "\n")
+        print(f"[samples] {task}: {len(samples)} generations -> {out_file}")
+
+        for s in samples[:n_print]:
+            doc = s.get("doc", {})
+            prompt = doc.get("prompt") or doc.get("text") or doc.get("question") or ""
+            # Metric key varies by task (pass@1, exact_match, …); report whatever is scalar.
+            scores = {k: v for k, v in s.items()
+                      if isinstance(v, (int, float, bool)) and k not in ("doc_id",)}
+            print("\n" + "=" * 70)
+            print(f"[{task}] doc_id={s.get('doc_id')}  scores={scores}")
+            print(f"--- prompt (last 400 chars) ---\n{str(prompt)[-400:]}")
+            print(f"--- raw generation ---\n{str(s.get('resps'))[:1200]}")
+            print(f"--- filtered (what was scored) ---\n{str(s.get('filtered_resps'))[:1200]}")
+        print("=" * 70)
 
 
 def run_tasks(args, q_model, out_dir):
@@ -86,6 +125,8 @@ def run_tasks(args, q_model, out_dir):
     if needs_code and os.environ.get("HF_ALLOW_CODE_EVAL") != "1":
         print("[WARN] HF_ALLOW_CODE_EVAL != 1; HumanEval will refuse to execute generated code.")
 
+    prefix = "fp_baseline" if args.fp_baseline else "extra_benchmarks"
+
     results = {}
     # Run each task separately so one failure (e.g. an unknown task name) doesn't
     # sink the others, and so partial results still get written.
@@ -101,9 +142,12 @@ def run_tasks(args, q_model, out_dir):
                 device=device,
                 limit=None if args.limit == -1 else args.limit,
                 confirm_run_unsafe_code=True,
+                log_samples=args.log_samples,
             )
             results.update(harness["results"])
             print(json.dumps(harness["results"], indent=2))
+            if args.log_samples:
+                dump_samples(harness.get("samples", {}), out_dir, prefix, args.print_samples)
         except Exception as e:  # noqa: BLE001 - want partial results on any task failure
             print(f"[ERROR] task '{task}' failed: {e}")
             results[task] = {"error": str(e)}
@@ -112,7 +156,6 @@ def run_tasks(args, q_model, out_dir):
     # don't clobber each other's results in the same output_dir. The fp baseline
     # gets its own prefix so it never overwrites a quantized run's numbers.
     tasks_slug = "_".join(task_names)
-    prefix = "fp_baseline" if args.fp_baseline else "extra_benchmarks"
     out_file = out_dir / f"{prefix}_{tasks_slug}_results.json"
     with open(out_file, "w") as f:
         json.dump(results, f, indent=2)
