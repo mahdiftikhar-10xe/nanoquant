@@ -11,6 +11,11 @@
 
 **NanoQuant** is a **post-training quantization** algorithm that enables **sub-1-bit** LLM weight quantization.
 
+> **Fork note.** This branch adds a mixed-precision study on Qwen3-1.7B: partial quantization,
+> a group-wise INT4 path, math/code calibration corpora, and 19 logged experiments.
+> Start at [`HANDOFF.md`](HANDOFF.md) for the code and how to run it, and
+> [`REPORT.md`](REPORT.md) for the findings.
+
 <div align="center">
 <img src="media/ppl_bpw.png" width="600">
 </div>

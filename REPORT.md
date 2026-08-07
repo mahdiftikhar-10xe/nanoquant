@@ -397,6 +397,7 @@ Compare rows only within the same calibration set _and_ the same quantized-layer
 | 11    | bpw sweep (0.8 / 0.9)                        | —          | script written, **not run**                                               | ⬜ todo          |
 | 14    | HumanEval / MATH-500 / ASDiv eval-only       | —          | HumanEval **pass@1 0.000** (real); asdiv metric bug, math500 unregistered | ⚠️ partly broken |
 | 20-fp | HumanEval fp16 baseline, 164 problems        | —          | **pass@1 0.378** — the retention denominator                              | ✅               |
+| 20    | INT4 trough, code calibration                | magicoder  | HumanEval **0.043**, GSM8K 0.008, PPL 504 — template bug, see the HumanEval push | ⚠️ rerun |
 
 <details>
 <summary><b>Per-experiment detail</b></summary>
@@ -593,15 +594,40 @@ measured, so each cross-check costs one eval run.
 | **Bonsai** (competitor)                 |        **0.323** |   0.854 |
 | NanoQuant 24/28 1-bit, wikitext2 calib  |            0.000 |   0.000 |
 | NanoQuant 24/28 1-bit, metamathqa calib |            0.000 |   0.000 |
+| NanoQuant INT4-trough, **magicoder** calib |         0.043 |   0.113 |
 
 - **HumanEval scoring is not broken.** fp16 scores 0.378 through the same path, so the quantized
   0.000 is a real result. Exp 14's wiring bugs are `math500` and `asdiv` only.
-- **0.000 across 164 problems is collapse, not weakness.** Even a poor 1.7B solves the trivial
-  problems, so the failure mode needs reading before more configs are spent.
-  `19_run_humaneval_eval.sh` defaults to `LOG_SAMPLES=1` for exactly that: prose or looping output
-  means code capability is gone, whereas near-correct bodies with broken indentation or a missed
-  stop token would be formatting damage — the same distinction the GSM8K strict-vs-flexible gap
-  measures in finding 4.
+
+#### Exp 20 — first code-calibrated run: 0.043, and the number is measuring a template bug
+
+Same scope and bpw as Exp 19 (all blocks quantized, 16–19 at INT4 g128, 1.453 bpw decoder);
+only `--calib_dataset` changed, metamathqa → magicoder.
+
+| Metric | metamathqa (Exp 19) | magicoder (Exp 20) |
+| ------ | ------------------: | -----------------: |
+| HumanEval pass@1 | 0.000 | **0.043** (7/164) |
+| GSM8K strict | 0.448 | **0.008** |
+| wikitext PPL (end) | 188.6 | **504.3** |
+| PPL blow-up vs block 0 | ×8.4 | **×22.2** |
+| final KD loss | 0.3640 | 0.4884 |
+
+- **First non-zero HumanEval, but the sample dump disqualifies the number.** All 164 completions
+  restate the function signature at column 0 instead of continuing the body, and 142 of them fill
+  it with a stub (`# Your code here` / bare `pass`). Python lets the second definition win, so the
+  graded program calls a function that returns `None`. The 7 passes are rows where the restated
+  body happened to be a real implementation.
+- **Cause is the calibration template, not the quantizer.** `template="# {q}\n{a}"` comments only
+  the *first* line of a multi-line spec. Magicoder's `problem` field is instruction prose wrapping
+  a fenced skeleton that carries literal `# Your code here` markers, so all of it entered the
+  windows as raw text and the model learned to reproduce it. `code_only=True` never applied — it
+  strips fences from `solution` only. Fixed by `_comment_block` (comments every line) plus a new
+  `magicoder_code` source that drops the spec entirely, now the script default.
+- **The trade is not a trade — it is a worse reconstruction.** A domain trade would drop GSM8K to
+  ~0.15–0.25 with PPL roughly flat. Instead PPL degrades 2.7× more than the math-calibrated run and
+  KD loss ends 34% higher. Pure code is a narrow activation distribution — punctuation, identifiers,
+  indentation, almost no natural language — so ADMM reconstructs against statistics that generalize
+  to nothing else. Expect any single-domain code set to need a mix.
 - **Calibration alone probably will not clear Bonsai.** 0.323/0.378 is **85% retention**, above
   anything measured here: 67% on GSM8K, which is this quantizer's _own_ calibration domain, and 33%
   on Minerva MATH. HumanEval is long structured generation, i.e. the Minerva regime rather than the

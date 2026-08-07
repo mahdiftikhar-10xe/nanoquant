@@ -243,16 +243,36 @@ def _generate_qa_samples(hf_name, hf_config, split, q_field, a_field,
 
 def _strip_markdown_fences(text):
     """
-    Return only the fenced code blocks of an instruct-style answer, or the text unchanged
-    when it has no fences.
+    Return only the fenced code blocks of an instruct-style answer, or None when the text
+    has no fences at all.
 
     Instruct code corpora (Magicoder, Evol-Instruct-Code) wrap their solutions in
     ```python fences and surround them with prose explanation. HumanEval scores a raw
     source-code completion, so calibrating on the prose teaches the wrong activation
     statistics; keeping only the fenced bodies makes the sample look like a Python file.
+
+    Returning None rather than the original text on a miss is deliberate. The caller drops
+    those rows instead of admitting them unfiltered — an unfenced "solution" is prose, and
+    letting prose through is the exact failure that produced HumanEval 0.043 (see
+    ``_comment_block``). A cleaner that silently passes input through on a miss reads as
+    protection while providing none.
     """
     blocks = re.findall(r"```(?:[a-zA-Z0-9_+-]*)\n(.*?)```", text, flags=re.DOTALL)
-    return "\n\n".join(b.strip() for b in blocks) if blocks else text
+    return "\n\n".join(b.strip() for b in blocks) if blocks else None
+
+
+def _comment_block(text):
+    """
+    Comment out every line of a multi-line spec, not just the first.
+
+    Non-obvious and load-bearing: a template like ``"# {q}\\n{a}"`` comments only line one,
+    so the rest of a multi-line spec enters the calibration stream as raw text. Magicoder's
+    ``problem`` field is instruction prose wrapping a fenced code skeleton with literal
+    ``# Your code here`` markers, and leaking that verbatim is what taught the first
+    code-calibrated run to restate the function and emit a stub body instead of an
+    implementation (164/164 completions, 142 of them stubs, HumanEval pass@1 0.043).
+    """
+    return "\n".join(f"# {line}" if line.strip() else "#" for line in text.splitlines())
 
 
 def _generate_concat_samples(row_texts, num_samples_to_generate, tokenizer, seq_len, seed, desc):
@@ -313,7 +333,8 @@ def _generate_concat_samples(row_texts, num_samples_to_generate, tokenizer, seq_
 
 def _generate_code_samples(hf_name, hf_config, split, num_samples_to_generate, tokenizer,
                            seq_len, seed, text_column=None, prompt_field=None, code_field=None,
-                           template="{q}\n{a}", code_only=False, streaming=False):
+                           template="{q}\n{a}", code_only=False, comment_prompt=True,
+                           drop_prompt=False, streaming=False):
     """
     Generate calibration samples from a code corpus.
 
@@ -336,7 +357,10 @@ def _generate_code_samples(hf_name, hf_config, split, num_samples_to_generate, t
     # few files (one repo, one style) and a local one only its lowest task ids.
     ds = ds.shuffle(seed=seed, buffer_size=10000) if streaming else ds.shuffle(seed=seed)
 
+    n_unfenced = 0
+
     def rows():
+        nonlocal n_unfenced
         for row in ds:
             if text_column is not None:
                 yield row.get(text_column)
@@ -346,11 +370,23 @@ def _generate_code_samples(hf_name, hf_config, split, num_samples_to_generate, t
                 continue
             if code_only:
                 code = _strip_markdown_fences(code)
-            yield template.format(q=prompt, a=code)
+                if code is None:
+                    # Unfenced answer = prose, not source. Dropping it costs nothing (only
+                    # ~900 of 75k rows are needed to fill the stream) and keeps English out
+                    # of a corpus whose whole purpose is to look like Python.
+                    n_unfenced += 1
+                    continue
+            if drop_prompt:
+                yield code
+                continue
+            yield template.format(q=_comment_block(prompt) if comment_prompt else prompt, a=code)
 
-    return _generate_concat_samples(
+    samples = _generate_concat_samples(
         rows(), num_samples_to_generate, tokenizer, seq_len, seed, desc=hf_name,
     )
+    if n_unfenced:
+        print(f"Dropped {n_unfenced} unfenced (prose-only) rows from {hf_name}.")
+    return samples
 
 
 # (hf_dataset_name, hf_config, text_column) for each long-document calibration source.
@@ -380,10 +416,19 @@ CALIB_QA_DATASETS = {
 # Templates render each row as something that reads like a Python source file, because
 # HumanEval prompts with a bare signature + docstring and scores the raw completion. An
 # `### Instruction:` framing would calibrate on chat formatting the benchmark never emits.
+#
+# WARNING: anything left uncommented in a window is behaviour the model will imitate. The
+# first code-calibrated run used `template="# {q}\n{a}"`, which comments only the FIRST line
+# of a multi-line spec — the rest of Magicoder's `problem` field (instruction prose plus a
+# fenced skeleton carrying literal `# Your code here` markers) entered the stream as raw
+# text. Result: HumanEval 0.043, with all 164 completions restating the function signature
+# and 142 of them filling it with a stub instead of an implementation. `comment_prompt`
+# (default True) now comments every line; `drop_prompt=True` omits the spec entirely.
 CALIB_CODE_DATASETS = {
     # Tightest in-domain analog to HumanEval (NL spec -> single function), but only ~470
     # rows across the three non-test splits, so windows overlap heavily at 128 samples.
-    # MBPP's own `test` split is held out here to keep the eval task clean.
+    # MBPP's own `test` split is held out here to keep the eval task clean. Its `text` is a
+    # single plain sentence, so it was never affected by the multi-line comment bug.
     'mbpp': dict(
         hf_name="google-research-datasets/mbpp", hf_config="full",
         split="train+validation+prompt",
@@ -395,6 +440,14 @@ CALIB_CODE_DATASETS = {
         hf_name="ise-uiuc/Magicoder-OSS-Instruct-75K", hf_config=None, split="train",
         prompt_field="problem", code_field="solution",
         template="# {q}\n{a}\n", code_only=True,
+    ),
+    # Same corpus, spec dropped: solutions only, so a window is nothing but working Python.
+    # This is the variant that matches how HumanEval is scored — the model sees code and
+    # must continue code, with no instruction text anywhere to imitate.
+    'magicoder_code': dict(
+        hf_name="ise-uiuc/Magicoder-OSS-Instruct-75K", hf_config=None, split="train",
+        prompt_field="problem", code_field="solution",
+        code_only=True, drop_prompt=True,
     ),
     # Second instruct-style code set, useful as a replication of the `magicoder` result
     # rather than a different capability.
