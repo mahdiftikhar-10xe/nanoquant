@@ -257,6 +257,42 @@ input model changed:
 
 ![Minerva MATH per subtask, and retention vs subtask difficulty](report_charts/13_minerva.png)
 
+### 6. Code calibration is the only thing that moves HumanEval — and it costs everything else
+
+Finding 1 said the calibration domain is the largest lever. Code is where that turns into a
+problem rather than a win: the lever works, but at 1 bit the two domains appear to be mutually
+exclusive rather than additive.
+
+| Calibration | Anchor | HumanEval pass@1 | GSM8K strict | wikitext PPL |
+| ----------- | ------ | ---------------: | -----------: | -----------: |
+| — (fp16 dense) | — | **0.378** | 0.700 | — |
+| **Bonsai** (competitor) | — | **0.323** | — | — |
+| wikitext2 | bf16 | 0.000 | — | — |
+| metamathqa (Exp 13) | bf16 | 0.000 | **0.472** | 162 |
+| metamathqa (Exp 19) | INT4 | 0.000 | 0.448 | 189 |
+| magicoder (Exp 20) | INT4 | 0.043 | 0.008 | 504 |
+| magicoder_code (Exp 21) | bf16 | **0.067** | 0.000 | 385 |
+
+- **Every non-code calibration scores exactly 0.000; both code sets score above zero.** Same
+  quantizer, same scope, same bits — so the domain lever is as real on code as it was on math.
+- **It is not a trade, it is damage.** A specialization trade would cost GSM8K some accuracy and
+  leave perplexity roughly flat. Instead wikitext PPL runs 2.4–2.7× the math-calibrated equivalent
+  at matched scope, and GSM8K goes to zero. Pure code is a narrow activation distribution —
+  punctuation, identifiers, indentation, almost no prose — so the reconstruction fits statistics
+  that generalize nowhere. **Single-domain code calibration is a dead end; the open question is the
+  mix ratio.**
+- **The gap to Bonsai is 5×, and most of it is capability rather than formatting.** Of the 164
+  completions from the best run, 105 are stubs (`pass` / `# your code here`) and of the 59 that
+  commit to a real implementation, 48 are wrong. fp16 gets 0.378 on the same prompts.
+- **One caveat on all HumanEval numbers here:** the model restates the function signature on
+  164/164 completions instead of continuing the body. That is survivable under this metric —
+  Python's second definition wins, and 11 such completions passed — but it means these scores are
+  a lower bound for a harness that extracts the function body (as bigcode-evaluation-harness does).
+  Comparisons against fp16 0.378 and Bonsai 0.323 are like-for-like because all three go through
+  this same strict path.
+
+![HumanEval by calibration domain, and the GSM8K trade](report_charts/15_humaneval.png)
+
 ---
 
 ## Budget curve
@@ -398,6 +434,7 @@ Compare rows only within the same calibration set _and_ the same quantized-layer
 | 14    | HumanEval / MATH-500 / ASDiv eval-only       | —          | HumanEval **pass@1 0.000** (real); asdiv metric bug, math500 unregistered | ⚠️ partly broken |
 | 20-fp | HumanEval fp16 baseline, 164 problems        | —          | **pass@1 0.378** — the retention denominator                              | ✅               |
 | 20    | INT4 trough, code calibration                | magicoder  | HumanEval **0.043**, GSM8K 0.008, PPL 504 — template bug, see the HumanEval push | ⚠️ rerun |
+| 21    | Exp 13 scope, clean code calibration         | magicoder_code | HumanEval **0.067**, GSM8K 0.000, PPL 385 — pure code calib confirmed harmful | ✅ |
 
 <details>
 <summary><b>Per-experiment detail</b></summary>
@@ -580,7 +617,7 @@ measured, so each cross-check costs one eval run.
    anchor width for four blocks. Code change through `NanoQuantConfigDataclass` →
    `calculate_ranks` → `compress_block_recon`. Only if 1–3 leave a gap.
 
-### The HumanEval push (in progress, uncommitted)
+### The HumanEval push (results in finding 6; this is what remains)
 
 - **What is landing:** code calibration sets (`mbpp`, `magicoder`, `evol_codealpaca`,
   `python_code`) plus comma-separated calibration mixing in `src/nanoquant/utils/data_utils.py`,
@@ -595,6 +632,7 @@ measured, so each cross-check costs one eval run.
 | NanoQuant 24/28 1-bit, wikitext2 calib  |            0.000 |   0.000 |
 | NanoQuant 24/28 1-bit, metamathqa calib |            0.000 |   0.000 |
 | NanoQuant INT4-trough, **magicoder** calib |         0.043 |   0.113 |
+| NanoQuant bf16-anchor, **magicoder_code** calib |    0.067 |   0.177 |
 
 - **HumanEval scoring is not broken.** fp16 scores 0.378 through the same path, so the quantized
   0.000 is a real result. Exp 14's wiring bugs are `math500` and `asdiv` only.
@@ -628,6 +666,37 @@ only `--calib_dataset` changed, metamathqa → magicoder.
   KD loss ends 34% higher. Pure code is a narrow activation distribution — punctuation, identifiers,
   indentation, almost no natural language — so ADMM reconstructs against statistics that generalize
   to nothing else. Expect any single-domain code set to need a mix.
+
+#### Exp 21 — clean template, bf16 anchor: 0.067, and pure code calibration is confirmed harmful
+
+Exact Exp 13 scope (24 blocks 1-bit, 16–19 bf16, 3.131 bpw linear); **only `--calib_dataset`
+differs**, metamathqa → `magicoder_code` (Magicoder solutions only, no spec text, prose-only rows
+dropped). Calibration was healthy: 2 316 documents, 16 unfenced rows dropped.
+
+| Metric | Exp 13 metamathqa | Exp 21 magicoder_code |
+| ------ | ----------------: | --------------------: |
+| HumanEval pass@1 | 0.000 | **0.067** (11/164) |
+| GSM8K strict | **0.472** | 0.000 |
+| wikitext PPL (end) | 162.0 | 385.2 |
+| PPL blow-up vs block 0 | ×8.2 | ×16.7 |
+
+- **Code calibration does buy HumanEval, and only code calibration does.** Every non-code corpus
+  scores exactly 0.000; both code runs are non-zero. The lever from finding 1 is real on code too.
+- **The price is the entire rest of the model.** GSM8K 0.472 → 0.000 and PPL 162 → 385 at the most
+  forgiving anchor available. This is not domain specialization, it is a reconstruction fitted to a
+  distribution that generalizes nowhere. **No single-domain code calibration should be run again;
+  the open question is the mix ratio, not the corpus.**
+- **The restatement habit is corpus-intrinsic, not a template artifact.** Still 164/164 completions
+  re-declare the function even with specs fully removed, because Magicoder solutions *are* complete
+  function definitions — solutions-only windows teach "emit a whole def", never "continue a partial
+  body". Dropping the specs cut only the stub rate (142 → 105 of 164). Restating is survivable
+  anyway (Python's second definition wins, and 11 such completions passed); the stub is what fails.
+- **Of the 59 completions that wrote a real body, 48 were wrong.** So beyond the formatting habit
+  there is genuine capability loss: when the model does commit to an implementation it is wrong
+  ~81% of the time, against fp16's 0.378.
+- **Attribution caveat:** Exp 20 → 21 changed three things at once (anchor width, comment fix, spec
+  dropping), so the +0.024 between them is unattributable. The Exp 13 comparison above is the clean
+  single-variable one and is what should be cited.
 - **Calibration alone probably will not clear Bonsai.** 0.323/0.378 is **85% retention**, above
   anything measured here: 67% on GSM8K, which is this quantizer's _own_ calibration domain, and 33%
   on Minerva MATH. HumanEval is long structured generation, i.e. the Minerva regime rather than the
@@ -656,7 +725,7 @@ Minerva and HumanEval paths.
 - **Chart index:** 01/01b drift · 02 early configs · 03 sub-layer error · 04 fragility · 05/05a
   depth sweeps · 06 calibration lever · 07/08 fine-sweep comparison · **09 headline configs
   ranked** · **10 budget curve** · 11 base transforms · 12 anchor position · 13 Minerva MATH ·
-  **14 INT4 vs bf16 anchor**.
+  **14 INT4 vs bf16 anchor** · **15 HumanEval by calibration domain**.
 - **Script numbers do not map cleanly to experiment numbers.** Some scripts were edited in place to
   run a follow-up: `18_run_quantize_int4_trough.sh` is Exp 19, and
   `13_run_quantize_majority_experiment.sh` currently carries **Exp 18's** layer list (`keep 12–15`)

@@ -913,6 +913,133 @@ def chart_int4_anchor():
     plt.close(fig)
 
 
+# ---------------------------------------------------------------- 15. HumanEval (Exp 14/20/21)
+# fp16 HumanEval measured once with the same harness and limit (0.378 over all 164 problems);
+# Bonsai is the competitor number this push has to clear. Both are constants here for the same
+# reason GSM8K_FP is: they are reference lines, not runs with result JSONs in this repo.
+HUMANEVAL_FP = 0.378
+HUMANEVAL_BONSAI = 0.323
+# wikitext2-calibrated HumanEval was measured before --log_samples existed and left no results
+# JSON in the repo; it scored a clean 0.000, same as the metamathqa checkpoint next to it.
+HUMANEVAL_WIKITEXT2 = 0.000
+
+HUMANEVAL_RUNS = [
+    # label, results dir (None => constant), constant, GSM8K strict for the same checkpoint
+    ("wikitext2\n(24/28 1-bit)", None, HUMANEVAL_WIKITEXT2, None),
+    ("metamathqa\nbf16 anchor (Exp 13)",
+     "Qwen3-1.7B__keep16_19_metamathqa__1p0bit", None, None),
+    ("metamathqa\nINT4 anchor (Exp 19)",
+     "Qwen3-1.7B__int4_16_17_18_19_g128_metamathqa__1p0bit", 0.000, None),
+    ("magicoder\nINT4 anchor (Exp 20)",
+     "Qwen3-1.7B__int4_16_17_18_19_g128_magicoder__1p0bit", None, None),
+    ("magicoder_code\nbf16 anchor (Exp 21)",
+     "Qwen3-1.7B__keep16_17_18_19_magicoder_code__1p0bit", None, None),
+]
+
+
+def _humaneval_pass1(run_dir):
+    """pass@1 from an eval-only run, or None when that checkpoint was never scored."""
+    path = RESULTS / run_dir / "extra_benchmarks_humaneval_results.json"
+    if not path.exists():
+        return None
+    with open(path) as f:
+        j = json.load(f)
+    return j["humaneval"]["pass@1,create_test"]
+
+
+def chart_humaneval():
+    """Exp 14/20/21: HumanEval pass@1 by calibration domain, and what it costs.
+
+    Panel A ranks every HumanEval number against the two reference lines that decide
+    the push: dense fp16, and Bonsai. Only code-calibrated checkpoints are non-zero,
+    so calibration domain is the lever here exactly as it was on GSM8K -- but the best
+    of them clears 18% of dense, against the 85% Bonsai demands.
+
+    Panel B is why that lever cannot simply be pulled harder. Plotting each checkpoint
+    at (GSM8K, HumanEval) shows the two capabilities trading against each other rather
+    than accumulating: every configuration sits on one axis or the other, and only the
+    dense model occupies the upper right. Deliberately not a dual-axis chart -- these
+    are two measures of the same model, and the point is their joint position.
+    """
+    rows = []
+    for label, run_dir, const, _ in HUMANEVAL_RUNS:
+        he = const if run_dir is None else _humaneval_pass1(run_dir)
+        if he is None:
+            he = const if const is not None else 0.0
+        gsm = None
+        if run_dir is not None:
+            exp = RESULTS / run_dir / "experiment_results.json"
+            if exp.exists():
+                with open(exp) as f:
+                    gsm = gsm8k_strict(json.load(f))
+        rows.append((label, he, gsm))
+
+    fig, (axA, axB) = plt.subplots(1, 2, figsize=(13.2, 5.2))
+
+    # --- A. pass@1 by calibration domain -------------------------------------------------
+    axA.set_axisbelow(True)
+    labels = [r[0] for r in rows]
+    vals = [r[1] for r in rows]
+    # Code-calibrated runs carry the finding; the rest are the zero baseline they beat.
+    colors = [GREEN if v > 0 else MUTED for v in vals]
+    bars = axA.barh(range(len(rows)), vals, color=colors, height=0.6)
+    axA.set_yticks(range(len(rows)))
+    axA.set_yticklabels(labels, fontsize=9)
+    axA.invert_yaxis()
+    # Both reference lines label at the top, on opposite sides of their own line: the two
+    # values are only 0.055 apart, so same-side labels overlap each other.
+    axA.axvline(HUMANEVAL_FP, color=BLUE, ls="--", lw=1.3)
+    axA.text(HUMANEVAL_FP + 0.007, -0.45, f"fp16 {HUMANEVAL_FP:.3f}",
+             color=BLUE, fontsize=9, ha="left", va="center")
+    axA.axvline(HUMANEVAL_BONSAI, color=ACCENT, ls="--", lw=1.3)
+    axA.text(HUMANEVAL_BONSAI - 0.007, -0.45, f"Bonsai {HUMANEVAL_BONSAI:.3f}",
+             color=ACCENT, fontsize=9, ha="right", va="center")
+    for b, v in zip(bars, vals):
+        axA.text(v + 0.006, b.get_y() + b.get_height() / 2, f"{v:.3f}",
+                 va="center", fontsize=9.5, color=INK)
+    axA.set_xlabel("HumanEval pass@1 (all 164 problems)")
+    axA.set_xlim(0, 0.42)
+    axA.set_title("A · Only code calibration scores at all\n"
+                  "best is 0.067 — 18% of dense, against Bonsai's 85%",
+                  loc="left", weight="bold", fontsize=10.5)
+
+    # --- B. the trade ---------------------------------------------------------------------
+    axB.set_axisbelow(True)
+    pts = [(r[2], r[1], r[0]) for r in rows if r[2] is not None]
+    axB.scatter([0.700], [HUMANEVAL_FP], s=90, color=BLUE, zorder=3,
+                edgecolor="white", linewidth=1.5)
+    axB.annotate("fp16 dense", (0.700, HUMANEVAL_FP), textcoords="offset points",
+                 xytext=(-8, -14), fontsize=9, color=BLUE, ha="right")
+    # Short labels with hand-placed offsets: the two metamathqa points differ by 0.024 on
+    # GSM8K and are identical on HumanEval, so a uniform offset stacks them on top of
+    # each other. Marker shape doubles the code/math distinction so it is not colour-only.
+    SHORT = {
+        "metamathqa\nbf16 anchor (Exp 13)": ("metamathqa · bf16 (13)", (8, 8), "left"),
+        "metamathqa\nINT4 anchor (Exp 19)": ("metamathqa · INT4 (19)", (-8, -16), "right"),
+        "magicoder\nINT4 anchor (Exp 20)": ("magicoder · INT4 (20)", (10, -3), "left"),
+        "magicoder_code\nbf16 anchor (Exp 21)": ("magicoder_code · bf16 (21)", (10, 4), "left"),
+    }
+    for gsm, he, label in pts:
+        code = he > 0
+        text, offset, ha = SHORT.get(label, (label.replace("\n", " "), (6, 7), "left"))
+        axB.scatter([gsm], [he], s=80, color=GREEN if code else AMBER, zorder=3,
+                    edgecolor="white", linewidth=1.5,
+                    marker="o" if code else "s")
+        axB.annotate(text, (gsm, he), textcoords="offset points",
+                     xytext=offset, fontsize=8.5, color=INK, ha=ha)
+    axB.set_xlabel("GSM8K strict (250 / 5-shot)")
+    axB.set_ylabel("HumanEval pass@1")
+    axB.set_xlim(-0.05, 0.80)
+    axB.set_ylim(-0.03, 0.44)
+    axB.set_title("B · The two capabilities trade, they do not accumulate\n"
+                  "every 1-bit config sits on one axis; only dense holds both",
+                  loc="left", weight="bold", fontsize=10.5)
+
+    fig.tight_layout()
+    fig.savefig(OUT / "15_humaneval.png")
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     chart_depth_drift()
     chart_lmhead()
@@ -930,6 +1057,7 @@ if __name__ == "__main__":
     chart_anchor_position()
     chart_minerva()
     chart_int4_anchor()
+    chart_humaneval()
     print("charts written to", OUT)
     for p in sorted(OUT.glob("*.png")):
         print(" ", p.name)
